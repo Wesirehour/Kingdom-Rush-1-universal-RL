@@ -1,0 +1,10 @@
+.venv/
+__pycache__/
+*.pyc
+game_runtime/
+decompiled/
+tools/ljd/
+checkpoints/
+runs/
+*.pt
+eval_scorecard.json

@@ -1,0 +1,117 @@
+"""Fast flat-numeric stdin/stdout client managing a headless Love2D Kingdom Rush worker."""
+
+import json
+import os
+import subprocess
+import time
+from pathlib import Path
+from typing import Any, Dict, Optional
+import numpy as np
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+_HEADLESS_DIR = PROJECT_ROOT / "headless_runtime"
+_FULL_DIR = PROJECT_ROOT / "game_runtime"
+_DEFAULT_RUNTIME = _HEADLESS_DIR if (_HEADLESS_DIR / "love.exe").exists() else _FULL_DIR
+
+LOVE_EXE = _DEFAULT_RUNTIME / "love.exe"
+GAME_SRC = _DEFAULT_RUNTIME / "game_src"
+VISUAL_LOVE_EXE = _FULL_DIR / "love.exe"
+VISUAL_GAME_SRC = _FULL_DIR / "game_src"
+RESP_PREFIX = b"KR_FLAT:"
+
+
+class KRWorkerClient:
+    """Manages one headless Love2D subprocess communicating via flat-numeric stdin/stdout pipes."""
+
+    def __init__(
+        self,
+        love_exe: Path = LOVE_EXE,
+        game_src: Path = GAME_SRC,
+        startup_timeout: float = 15.0,
+    ) -> None:
+        self.love_exe = Path(love_exe)
+        self.game_src = Path(game_src)
+        self.startup_timeout = startup_timeout
+        self.proc: Optional[subprocess.Popen] = None
+        self._start()
+
+    def _start(self) -> None:
+        env = os.environ.copy()
+        env["KR_HEADLESS"] = "1"
+        env["KR_ENTRY_SCRIPT"] = "kr_headless_bridge"
+
+        self.proc = subprocess.Popen(
+            [str(self.love_exe), str(self.game_src)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            env=env,
+            cwd=str(self.love_exe.parent),
+            bufsize=65536,
+        )
+
+        deadline = time.time() + self.startup_timeout
+        assert self.proc.stdout is not None
+        ready = False
+        while time.time() < deadline:
+            line = self.proc.stdout.readline()
+            if not line:
+                if self.proc.poll() is not None:
+                    raise RuntimeError(f"Love2D worker exited early with code {self.proc.returncode}")
+                time.sleep(0.01)
+                continue
+            if line.strip() == b"KR_BRIDGE_READY":
+                ready = True
+                break
+
+        if not ready:
+            self.close()
+            raise TimeoutError("Timed out waiting for KR_BRIDGE_READY from Love2D worker")
+
+    def _read_flat(self) -> np.ndarray:
+        assert self.proc is not None and self.proc.stdout is not None
+        while True:
+            raw = self.proc.stdout.readline()
+            if not raw:
+                raise ConnectionError(f"Lost pipe to Love2D worker (returncode={self.proc.poll()})")
+            if raw.startswith(RESP_PREFIX):
+                return np.fromstring(raw[len(RESP_PREFIX):].decode("ascii"), sep=" ", dtype=np.float32)
+
+    def reset(self, opts: Optional[Dict[str, Any]] = None) -> np.ndarray:
+        assert self.proc is not None and self.proc.stdin is not None
+        msg = ("R " + json.dumps(opts or {}, separators=(",", ":")) + "\n").encode("utf-8")
+        self.proc.stdin.write(msg)
+        self.proc.stdin.flush()
+        return self._read_flat()
+
+    def step(self, op: int, slot: int = 0, wp: int = 0, frame_skip: int = 15) -> np.ndarray:
+        assert self.proc is not None and self.proc.stdin is not None
+        msg = f"S {int(op)} {int(slot)} {int(wp)} {int(frame_skip)}\n".encode("ascii")
+        self.proc.stdin.write(msg)
+        self.proc.stdin.flush()
+        return self._read_flat()
+
+    def restart(self) -> None:
+        self.close()
+        self._start()
+
+    def close(self) -> None:
+        if self.proc is not None:
+            try:
+                if self.proc.stdin:
+                    self.proc.stdin.write(b"Q\n")
+                    self.proc.stdin.flush()
+                    self.proc.stdin.close()
+            except Exception:
+                pass
+            try:
+                self.proc.wait(timeout=1.5)
+            except Exception:
+                try:
+                    self.proc.kill()
+                except Exception:
+                    pass
+            self.proc = None
+
+    def __del__(self) -> None:
+        self.close()

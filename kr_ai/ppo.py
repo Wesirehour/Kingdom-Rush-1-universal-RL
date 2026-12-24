@@ -1,0 +1,341 @@
+"""MaskablePPO trainer tailored for RTX 3050 Ti (4GB VRAM) + multi-stage PLR curriculum."""
+
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Dict, List, Optional
+import time
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from .env import KingdomRushEnv
+from .model import SpatialGraphPolicy
+from .vec_env import ParallelKREnv
+
+try:
+    from torch.utils.tensorboard import SummaryWriter
+except Exception:
+    SummaryWriter = None
+
+
+@dataclass
+class PPOConfig:
+    total_timesteps: int = 1_000_000
+    num_envs: int = 8
+    num_steps: int = 256          # longer rollout horizon (8 * 256 = 2048 transitions/update)
+    minibatch_size: int = 128     # 16 minibatches/epoch for fast, smooth convergence on 4GB VRAM
+    update_epochs: int = 4
+    learning_rate: float = 3e-4
+    gamma: float = 0.995          # high gamma for long-horizon tower defense planning
+    gae_lambda: float = 0.95
+    clip_coef: float = 0.2
+    target_kl: float = 0.025      # early-stop PPO epochs when approx_kl > 1.5 * target_kl
+    ent_coef: float = 0.005       # starting entropy bonus (down-weighted across pointer heads)
+    ent_coef_end: float = 0.0005  # annealed final entropy bonus to avoid stochastic degradation
+    vf_coef: float = 0.5
+    max_grad_norm: float = 0.5
+    anneal_lr: bool = True
+    save_dir: str = "checkpoints"
+    save_every_updates: int = 20
+    eval_every_updates: int = 20
+    log_every_updates: int = 5
+    use_amp: bool = True          # mixed precision FP16 on RTX 3050 Ti Tensor Cores
+
+
+def _obs_to_torch(obs: Dict[str, np.ndarray], device: torch.device) -> Dict[str, torch.Tensor]:
+    out = {}
+    for k, v in obs.items():
+        t = torch.from_numpy(v)
+        out[k] = t.to(device, non_blocking=True)
+    return out
+
+
+class MaskablePPOTrainer:
+    """Clean, self-contained MaskablePPO trainer for our factorized SpatialGraphPolicy."""
+
+    def __init__(
+        self,
+        vec_env: ParallelKREnv,
+        policy: SpatialGraphPolicy,
+        cfg: PPOConfig,
+        device: Optional[torch.device] = None,
+    ) -> None:
+        self.vec_env = vec_env
+        self.cfg = cfg
+        self.device = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        self.policy = policy.to(self.device)
+        self.optimizer = torch.optim.AdamW(self.policy.parameters(), lr=cfg.learning_rate, eps=1e-5, weight_decay=1e-4)
+        self.scaler = torch.amp.GradScaler("cuda", enabled=(cfg.use_amp and self.device.type == "cuda"))
+
+        self.save_dir = Path(cfg.save_dir)
+        self.save_dir.mkdir(parents=True, exist_ok=True)
+        self.writer = SummaryWriter(log_dir=str(self.save_dir / "tb")) if SummaryWriter is not None else None
+        self.global_step = 0
+        self.update_idx = 0
+        self._eval_env: Optional[KingdomRushEnv] = None
+
+    def _run_greedy_eval(self, max_stages: int = 8) -> Dict[str, float]:
+        """Run deterministic greedy evaluation on curriculum stages (up to max_stages)."""
+        stages = self.vec_env.curriculum.stages
+        if len(stages) > max_stages:
+            idxs = np.linspace(0, len(stages) - 1, max_stages, dtype=int)
+            eval_stages = [stages[i] for i in idxs]
+        else:
+            eval_stages = stages
+
+        if self._eval_env is None:
+            self._eval_env = KingdomRushEnv(frame_skip=self.vec_env.envs[0].frame_skip)
+
+        self.policy.eval()
+        wins = 0
+        perfects = 0
+        lives_fracs = []
+        for spec in eval_stages:
+            obs, info = self._eval_env.reset(seed=777, options=spec.to_opts())
+            done = trunc = False
+            while not (done or trunc):
+                obs_t = {k: torch.from_numpy(v).unsqueeze(0).to(self.device) for k, v in obs.items()}
+                with torch.no_grad():
+                    act_t, _, _, _ = self.policy.get_action_and_value(obs_t, deterministic=True)
+                obs, _, done, trunc, info = self._eval_env.step(act_t[0].cpu().numpy())
+            wins += int(info["victory"])
+            perfects += int(info["perfect"])
+            lives_fracs.append(info["lives"] / max(1, info["max_lives"]))
+
+        n = max(1, len(eval_stages))
+        return {
+            "eval_win": wins / n,
+            "eval_perfect": perfects / n,
+            "eval_lives_frac": float(np.mean(lives_fracs)),
+        }
+
+    def save_checkpoint(self, name: str = "latest.pt") -> Path:
+        path = self.save_dir / name
+        torch.save({
+            "model": self.policy.state_dict(),
+            "optimizer": self.optimizer.state_dict(),
+            "global_step": self.global_step,
+            "update_idx": self.update_idx,
+            "curriculum": {
+                "perfect_ema": self.vec_env.curriculum.perfect_ema,
+                "win_ema": self.vec_env.curriculum.win_ema,
+                "wave_ema": self.vec_env.curriculum.wave_ema,
+                "episodes": self.vec_env.curriculum.episodes,
+            },
+        }, path)
+        return path
+
+    def load_checkpoint(self, path: str) -> None:
+        ckpt = torch.load(path, map_location=self.device, weights_only=False)
+        self.policy.load_state_dict(ckpt["model"])
+        if "optimizer" in ckpt:
+            self.optimizer.load_state_dict(ckpt["optimizer"])
+        self.global_step = int(ckpt.get("global_step", 0))
+        self.update_idx = int(ckpt.get("update_idx", 0))
+
+    def train(self) -> Dict[str, float]:
+        cfg = self.cfg
+        batch_size = cfg.num_envs * cfg.num_steps
+        num_updates = max(1, cfg.total_timesteps // batch_size)
+
+        obs_np, _ = self.vec_env.reset()
+
+        # Preallocate rollout storage on CPU (keeps GPU VRAM tiny!)
+        obs_buf: Dict[str, np.ndarray] = {
+            k: np.zeros((cfg.num_steps, *v.shape), dtype=v.dtype)
+            for k, v in obs_np.items()
+        }
+        actions_buf = np.zeros((cfg.num_steps, cfg.num_envs, 3), dtype=np.int64)
+        logprobs_buf = np.zeros((cfg.num_steps, cfg.num_envs), dtype=np.float32)
+        rewards_buf = np.zeros((cfg.num_steps, cfg.num_envs), dtype=np.float32)
+        dones_buf = np.zeros((cfg.num_steps, cfg.num_envs), dtype=np.float32)
+        values_buf = np.zeros((cfg.num_steps, cfg.num_envs), dtype=np.float32)
+
+        recent_returns: List[float] = []
+        recent_wins: List[float] = []
+        recent_perfects: List[float] = []
+        recent_waves: List[float] = []
+
+        t_start = time.perf_counter()
+        best_eval_score = -1.0
+
+        try:
+            for update in range(1, num_updates + 1):
+                self.update_idx += 1
+                prog = (update - 1) / max(1, num_updates)
+                if cfg.anneal_lr:
+                    frac = max(0.10, 1.0 - 0.90 * prog)
+                    for pg in self.optimizer.param_groups:
+                        pg["lr"] = cfg.learning_rate * frac
+                cur_ent_coef = cfg.ent_coef + (cfg.ent_coef_end - cfg.ent_coef) * prog
+
+                # --- 1. Rollout collection ---
+                self.policy.eval()
+                for step in range(cfg.num_steps):
+                    for k in obs_buf:
+                        obs_buf[k][step] = obs_np[k]
+
+                    with torch.no_grad():
+                        obs_t = _obs_to_torch(obs_np, self.device)
+                        act_t, logp_t, _, val_t = self.policy.get_action_and_value(obs_t)
+
+                    act_np = act_t.cpu().numpy()
+                    actions_buf[step] = act_np
+                    logprobs_buf[step] = logp_t.cpu().numpy()
+                    values_buf[step] = val_t.cpu().numpy()
+
+                    obs_np, rews, dones, infos = self.vec_env.step(act_np)
+                    rewards_buf[step] = rews
+                    dones_buf[step] = dones.astype(np.float32)
+                    self.global_step += cfg.num_envs
+
+                    for i, d in enumerate(dones):
+                        if d:
+                            recent_returns.append(infos[i].get("episode_return", 0.0))
+                            recent_wins.append(1.0 if infos[i].get("victory") else 0.0)
+                            recent_perfects.append(1.0 if infos[i].get("perfect") else 0.0)
+                            recent_waves.append(float(infos[i].get("wave_frac", 0.0)))
+
+                # Keep rolling window of last 100 completed episodes
+                if len(recent_returns) > 100:
+                    recent_returns = recent_returns[-100:]
+                    recent_wins = recent_wins[-100:]
+                    recent_perfects = recent_perfects[-100:]
+                    recent_waves = recent_waves[-100:]
+
+                # --- 2. GAE Advantage Computation ---
+                with torch.no_grad():
+                    next_val = self.policy.get_value(_obs_to_torch(obs_np, self.device)).cpu().numpy()
+
+                advantages = np.zeros_like(rewards_buf)
+                last_gae = np.zeros(cfg.num_envs, dtype=np.float32)
+                for t in reversed(range(cfg.num_steps)):
+                    next_nonterminal = 1.0 - dones_buf[t]
+                    next_values = next_val if t == cfg.num_steps - 1 else values_buf[t + 1]
+                    delta = rewards_buf[t] + cfg.gamma * next_values * next_nonterminal - values_buf[t]
+                    last_gae = delta + cfg.gamma * cfg.gae_lambda * next_nonterminal * last_gae
+                    advantages[t] = last_gae
+                returns = advantages + values_buf
+
+                # --- 3. PPO Minibatch Optimization with KL Early Stopping ---
+                b_obs = {k: v.reshape(batch_size, *v.shape[2:]) for k, v in obs_buf.items()}
+                b_actions = actions_buf.reshape(batch_size, 3)
+                b_logprobs = logprobs_buf.reshape(batch_size)
+                b_advantages = advantages.reshape(batch_size)
+                b_returns = returns.reshape(batch_size)
+
+                self.policy.train()
+                inds = np.arange(batch_size)
+                pg_losses, v_losses, ent_losses, approx_kls = [], [], [], []
+                early_stopped = False
+
+                for _ in range(cfg.update_epochs):
+                    np.random.shuffle(inds)
+                    epoch_kls = []
+                    for start in range(0, batch_size, cfg.minibatch_size):
+                        mb = inds[start : start + cfg.minibatch_size]
+                        mb_obs = _obs_to_torch({k: v[mb] for k, v in b_obs.items()}, self.device)
+                        mb_act = torch.from_numpy(b_actions[mb]).to(self.device)
+                        mb_old_logp = torch.from_numpy(b_logprobs[mb]).to(self.device)
+                        mb_adv = torch.from_numpy(b_advantages[mb]).to(self.device)
+                        mb_ret = torch.from_numpy(b_returns[mb]).to(self.device)
+
+                        mb_adv = (mb_adv - mb_adv.mean()) / (mb_adv.std() + 1e-8)
+
+                        with torch.amp.autocast("cuda", enabled=(cfg.use_amp and self.device.type == "cuda")):
+                            _, new_logp, entropy, new_val = self.policy.get_action_and_value(mb_obs, action=mb_act)
+                            new_val = new_val.float()
+                            log_ratio = (new_logp - mb_old_logp).clamp(-10.0, 10.0)
+                            ratio = log_ratio.exp()
+
+                            pg_loss1 = -mb_adv * ratio
+                            pg_loss2 = -mb_adv * torch.clamp(ratio, 1.0 - cfg.clip_coef, 1.0 + cfg.clip_coef)
+                            pg_loss = torch.max(pg_loss1, pg_loss2).mean()
+
+                            v_loss = F.smooth_l1_loss(new_val, mb_ret, beta=1.0)
+                            ent_loss = entropy.mean()
+
+                            loss = pg_loss + cfg.vf_coef * v_loss - cur_ent_coef * ent_loss
+
+                        self.optimizer.zero_grad(set_to_none=True)
+                        self.scaler.scale(loss).backward()
+                        self.scaler.unscale_(self.optimizer)
+                        nn.utils.clip_grad_norm_(self.policy.parameters(), cfg.max_grad_norm)
+                        self.scaler.step(self.optimizer)
+                        self.scaler.update()
+
+                        with torch.no_grad():
+                            approx_kl = ((ratio - 1.0) - log_ratio).mean().item()
+                        pg_losses.append(pg_loss.item())
+                        v_losses.append(v_loss.item())
+                        ent_losses.append(ent_loss.item())
+                        approx_kls.append(approx_kl)
+                        epoch_kls.append(approx_kl)
+
+                        if cfg.target_kl > 0 and approx_kl > 2.0 * cfg.target_kl:
+                            early_stopped = True
+                            break
+
+                    if early_stopped or (cfg.target_kl > 0 and np.mean(epoch_kls) > 1.5 * cfg.target_kl):
+                        break
+
+                if update % cfg.log_every_updates == 0 or update == num_updates:
+                    elapsed = time.perf_counter() - t_start
+                    sps = self.global_step / max(elapsed, 1e-6)
+                    win_r = float(np.mean(recent_wins)) if recent_wins else 0.0
+                    perf_r = float(np.mean(recent_perfects)) if recent_perfects else 0.0
+                    ret_m = float(np.mean(recent_returns)) if recent_returns else 0.0
+                    wave_m = float(np.mean(recent_waves)) if recent_waves else 0.0
+                    csum = self.vec_env.curriculum.summary()
+                    print(
+                        f"[Upd {update:4d}/{num_updates} | Step {self.global_step:8d} | {sps:6.0f} sps] "
+                        f"ret={ret_m:6.2f} win={win_r*100:5.1f}% perf={perf_r*100:5.1f}% wave={wave_m*100:5.1f}% | "
+                        f"pg={np.mean(pg_losses):+.4f} vf={np.mean(v_losses):.3f} ent={np.mean(ent_losses):.3f}({cur_ent_coef:.4f}) kl={np.mean(approx_kls):.4f} | "
+                        f"PLR_win={csum['mean_win_ema']*100:4.1f}% PLR_perf={csum['mean_perfect_ema']*100:4.1f}%",
+                        flush=True,
+                    )
+                    if self.writer is not None:
+                        self.writer.add_scalar("charts/mean_return", ret_m, self.global_step)
+                        self.writer.add_scalar("charts/win_rate", win_r, self.global_step)
+                        self.writer.add_scalar("charts/perfect_rate", perf_r, self.global_step)
+                        self.writer.add_scalar("charts/wave_progress", wave_m, self.global_step)
+                        self.writer.add_scalar("charts/sps", sps, self.global_step)
+                        self.writer.add_scalar("losses/pg_loss", float(np.mean(pg_losses)), self.global_step)
+                        self.writer.add_scalar("losses/value_loss", float(np.mean(v_losses)), self.global_step)
+                        self.writer.add_scalar("losses/entropy", float(np.mean(ent_losses)), self.global_step)
+                        self.writer.add_scalar("losses/ent_coef", cur_ent_coef, self.global_step)
+                        self.writer.add_scalar("losses/approx_kl", float(np.mean(approx_kls)), self.global_step)
+                        self.writer.add_scalar("plr/perfect_stages", csum["perfect_stages"], self.global_step)
+                        self.writer.add_scalar("plr/mean_win_ema", csum["mean_win_ema"], self.global_step)
+                        self.writer.add_scalar("plr/mean_perfect_ema", csum["mean_perfect_ema"], self.global_step)
+
+                if cfg.eval_every_updates > 0 and (update % cfg.eval_every_updates == 0 or update == num_updates):
+                    ev = self._run_greedy_eval()
+                    eval_score = 0.50 * ev["eval_perfect"] + 0.35 * ev["eval_win"] + 0.15 * ev["eval_lives_frac"]
+                    print(
+                        f"  >>> [GREEDY EVAL @ Step {self.global_step}] "
+                        f"win={ev['eval_win']*100:5.1f}% perf={ev['eval_perfect']*100:5.1f}% lives={ev['eval_lives_frac']*100:5.1f}%",
+                        flush=True,
+                    )
+                    if self.writer is not None:
+                        self.writer.add_scalar("eval/win_rate", ev["eval_win"], self.global_step)
+                        self.writer.add_scalar("eval/perfect_rate", ev["eval_perfect"], self.global_step)
+                        self.writer.add_scalar("eval/lives_frac", ev["eval_lives_frac"], self.global_step)
+                    if eval_score >= best_eval_score:
+                        best_eval_score = eval_score
+                        self.save_checkpoint("best.pt")
+
+                if update % cfg.save_every_updates == 0 or update == num_updates:
+                    self.save_checkpoint("latest.pt")
+        finally:
+            if self._eval_env is not None:
+                self._eval_env.close()
+                self._eval_env = None
+
+        return {
+            "global_step": self.global_step,
+            "win_rate": float(np.mean(recent_wins)) if recent_wins else 0.0,
+            "perfect_rate": float(np.mean(recent_perfects)) if recent_perfects else 0.0,
+            "mean_return": float(np.mean(recent_returns)) if recent_returns else 0.0,
+        }
