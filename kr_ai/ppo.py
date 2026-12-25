@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional
+import os
 import time
 import numpy as np
 import torch
@@ -23,24 +24,24 @@ except Exception:
 class PPOConfig:
     total_timesteps: int = 1_000_000
     num_envs: int = 8
-    num_steps: int = 256          # longer rollout horizon (8 * 256 = 2048 transitions/update)
-    minibatch_size: int = 128     # 16 minibatches/epoch for fast, smooth convergence on 4GB VRAM
+    num_steps: int = 512          # longer rollout horizon (8 * 512 = 4096 transitions/update)
+    minibatch_size: int = 256     # 16 minibatches/epoch
     update_epochs: int = 4
     learning_rate: float = 3e-4
-    gamma: float = 0.995          # high gamma for long-horizon tower defense planning
+    gamma: float = 0.996          # long-horizon discount (with frame_skip=30 -> ~250s effective horizon)
     gae_lambda: float = 0.95
     clip_coef: float = 0.2
     target_kl: float = 0.025      # early-stop PPO epochs when approx_kl > 1.5 * target_kl
-    ent_coef: float = 0.005       # starting entropy bonus (down-weighted across pointer heads)
-    ent_coef_end: float = 0.0005  # annealed final entropy bonus to avoid stochastic degradation
+    ent_coef: float = 0.01        # starting entropy bonus to keep tower diversity healthy
+    ent_coef_end: float = 0.002   # non-zero final floor to prevent single-tower argmax collapse
     vf_coef: float = 0.5
     max_grad_norm: float = 0.5
     anneal_lr: bool = True
     save_dir: str = "checkpoints"
-    save_every_updates: int = 20
-    eval_every_updates: int = 20
+    save_every_updates: int = 15
+    eval_every_updates: int = 15
     log_every_updates: int = 5
-    use_amp: bool = True          # mixed precision FP16 on RTX 3050 Ti Tensor Cores
+    use_amp: bool = True          # mixed precision FP16 on CUDA Tensor Cores
 
 
 def _obs_to_torch(obs: Dict[str, np.ndarray], device: torch.device) -> Dict[str, torch.Tensor]:
@@ -75,9 +76,9 @@ class MaskablePPOTrainer:
         self.update_idx = 0
         self._eval_env: Optional[KingdomRushEnv] = None
 
-    def _run_greedy_eval(self, max_stages: int = 8) -> Dict[str, float]:
-        """Run deterministic greedy evaluation on curriculum stages (up to max_stages)."""
-        stages = self.vec_env.curriculum.stages
+    def _run_greedy_eval(self, max_stages: int = 12) -> Dict[str, float]:
+        """Run deterministic greedy evaluation across currently active curriculum stages."""
+        stages = self.vec_env.curriculum.active_stages
         if len(stages) > max_stages:
             idxs = np.linspace(0, len(stages) - 1, max_stages, dtype=int)
             eval_stages = [stages[i] for i in idxs]
@@ -108,22 +109,34 @@ class MaskablePPOTrainer:
             "eval_win": wins / n,
             "eval_perfect": perfects / n,
             "eval_lives_frac": float(np.mean(lives_fracs)),
+            "eval_active_stages": len(stages),
+            "eval_num_evaluated": len(eval_stages),
         }
 
     def save_checkpoint(self, name: str = "latest.pt") -> Path:
         path = self.save_dir / name
+        tmp_path = path.with_suffix(".pt.tmp")
         torch.save({
             "model": self.policy.state_dict(),
             "optimizer": self.optimizer.state_dict(),
             "global_step": self.global_step,
             "update_idx": self.update_idx,
+            "meta": {
+                "frame_skip": self.vec_env.envs[0].frame_skip,
+                "hidden_dim": self.policy.hidden_dim,
+                "num_heads": self.policy.num_heads,
+                "num_layers": len(self.policy.wp_self_layers),
+            },
             "curriculum": {
                 "perfect_ema": self.vec_env.curriculum.perfect_ema,
                 "win_ema": self.vec_env.curriculum.win_ema,
                 "wave_ema": self.vec_env.curriculum.wave_ema,
                 "episodes": self.vec_env.curriculum.episodes,
+                "active_count": self.vec_env.curriculum.active_count,
+                "tier_idx": self.vec_env.curriculum.tier_idx,
             },
-        }, path)
+        }, tmp_path)
+        os.replace(tmp_path, path)
         return path
 
     def load_checkpoint(self, path: str) -> None:
@@ -159,6 +172,7 @@ class MaskablePPOTrainer:
 
         t_start = time.perf_counter()
         best_eval_score = -1.0
+        best_plr_win = -1.0
 
         try:
             for update in range(1, num_updates + 1):
@@ -280,6 +294,18 @@ class MaskablePPOTrainer:
                     if early_stopped or (cfg.target_kl > 0 and np.mean(epoch_kls) > 1.5 * cfg.target_kl):
                         break
 
+                # Check progressive frontier unlock after rollout + update
+                unlock_info = self.vec_env.curriculum.maybe_unlock()
+                if unlock_info is not None:
+                    old_tier = unlock_info["tier_idx"]
+                    self.save_checkpoint(f"tier{old_tier}_mastered.pt")
+                    print(
+                        f"  *** [CURRICULUM UNLOCK @ Step {self.global_step}] "
+                        f"Active stages: {unlock_info['old_active']} -> {unlock_info['new_active']}/{len(self.vec_env.curriculum.stages)} "
+                        f"(prev active win={unlock_info['active_win_ema']*100:.1f}% perf={unlock_info['active_perfect_ema']*100:.1f}%) ***",
+                        flush=True,
+                    )
+
                 if update % cfg.log_every_updates == 0 or update == num_updates:
                     elapsed = time.perf_counter() - t_start
                     sps = self.global_step / max(elapsed, 1e-6)
@@ -289,7 +315,7 @@ class MaskablePPOTrainer:
                     wave_m = float(np.mean(recent_waves)) if recent_waves else 0.0
                     csum = self.vec_env.curriculum.summary()
                     print(
-                        f"[Upd {update:4d}/{num_updates} | Step {self.global_step:8d} | {sps:6.0f} sps] "
+                        f"[Upd {update:4d}/{num_updates} | Step {self.global_step:8d} | {sps:5.0f} sps | act={csum['active_stages']:2d}/{csum['num_stages']:2d}] "
                         f"ret={ret_m:6.2f} win={win_r*100:5.1f}% perf={perf_r*100:5.1f}% wave={wave_m*100:5.1f}% | "
                         f"pg={np.mean(pg_losses):+.4f} vf={np.mean(v_losses):.3f} ent={np.mean(ent_losses):.3f}({cur_ent_coef:.4f}) kl={np.mean(approx_kls):.4f} | "
                         f"PLR_win={csum['mean_win_ema']*100:4.1f}% PLR_perf={csum['mean_perfect_ema']*100:4.1f}%",
@@ -306,24 +332,36 @@ class MaskablePPOTrainer:
                         self.writer.add_scalar("losses/entropy", float(np.mean(ent_losses)), self.global_step)
                         self.writer.add_scalar("losses/ent_coef", cur_ent_coef, self.global_step)
                         self.writer.add_scalar("losses/approx_kl", float(np.mean(approx_kls)), self.global_step)
+                        self.writer.add_scalar("plr/active_stages", csum["active_stages"], self.global_step)
                         self.writer.add_scalar("plr/perfect_stages", csum["perfect_stages"], self.global_step)
                         self.writer.add_scalar("plr/mean_win_ema", csum["mean_win_ema"], self.global_step)
                         self.writer.add_scalar("plr/mean_perfect_ema", csum["mean_perfect_ema"], self.global_step)
+                        self.writer.add_scalar("plr/global_win_ema", csum["global_win_ema"], self.global_step)
 
                 if cfg.eval_every_updates > 0 and (update % cfg.eval_every_updates == 0 or update == num_updates):
                     ev = self._run_greedy_eval()
-                    eval_score = 0.50 * ev["eval_perfect"] + 0.35 * ev["eval_win"] + 0.15 * ev["eval_lives_frac"]
+                    csum = self.vec_env.curriculum.summary()
+                    raw_eval_score = 0.50 * ev["eval_perfect"] + 0.35 * ev["eval_win"] + 0.15 * ev["eval_lives_frac"]
+                    # Weight by unlocked curriculum coverage so unlocking a harder tier smoothly tracks global progress
+                    global_eval_score = (ev["eval_active_stages"] / max(1, csum["num_stages"])) * raw_eval_score
+                    plr_gwin = csum["global_win_ema"]
                     print(
-                        f"  >>> [GREEDY EVAL @ Step {self.global_step}] "
-                        f"win={ev['eval_win']*100:5.1f}% perf={ev['eval_perfect']*100:5.1f}% lives={ev['eval_lives_frac']*100:5.1f}%",
+                        f"  >>> [GREEDY EVAL @ Step {self.global_step} | {ev['eval_num_evaluated']}/{ev['eval_active_stages']} active stages] "
+                        f"win={ev['eval_win']*100:5.1f}% perf={ev['eval_perfect']*100:5.1f}% lives={ev['eval_lives_frac']*100:5.1f}% "
+                        f"(score={global_eval_score:.3f})",
                         flush=True,
                     )
                     if self.writer is not None:
                         self.writer.add_scalar("eval/win_rate", ev["eval_win"], self.global_step)
                         self.writer.add_scalar("eval/perfect_rate", ev["eval_perfect"], self.global_step)
                         self.writer.add_scalar("eval/lives_frac", ev["eval_lives_frac"], self.global_step)
-                    if eval_score >= best_eval_score:
-                        best_eval_score = eval_score
+                        self.writer.add_scalar("eval/global_score", global_eval_score, self.global_step)
+                    improved = (global_eval_score > best_eval_score + 1e-6) or (
+                        abs(global_eval_score - best_eval_score) <= 1e-6 and plr_gwin > best_plr_win + 1e-4
+                    )
+                    if improved:
+                        best_eval_score = global_eval_score
+                        best_plr_win = plr_gwin
                         self.save_checkpoint("best.pt")
 
                 if update % cfg.save_every_updates == 0 or update == num_updates:

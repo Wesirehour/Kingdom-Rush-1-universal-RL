@@ -31,21 +31,39 @@ class StageSpec:
 
 
 class StageCurriculum:
-    """Prioritized Level Replay (PLR) sampler that focuses training on unsolved / low-perfect-rate stages."""
+    """Progressive Frontier-Unlock + Learnable-Frontier PLR sampler.
+
+    When `tier_sizes` is provided, stages are unlocked tier-by-tier only after the
+    currently active pool reaches `unlock_win_threshold` (preventing 0%-win collapse).
+    """
 
     def __init__(
         self,
         stages: List[StageSpec],
-        temperature: float = 1.0,
+        temperature: float = 0.7,
         min_prob: Optional[float] = None,
+        tier_sizes: Optional[List[int]] = None,
+        unlock_win_threshold: float = 0.70,
+        min_episodes_per_stage: int = 12,
         seed: int = 42,
     ) -> None:
         assert len(stages) > 0
         self.stages = stages
         self.temperature = temperature
-        # Guarantee healthy floor replay per stage so mastered stages are never forgotten
-        self.min_prob = min_prob if min_prob is not None else min(0.15, 0.4 / len(stages))
+        self._fixed_min_prob = min_prob
+        self.unlock_win_threshold = unlock_win_threshold
+        self.min_episodes_per_stage = min_episodes_per_stage
         self.rng = np.random.default_rng(seed)
+
+        if tier_sizes is not None:
+            assert sum(tier_sizes) == len(stages), "tier_sizes must sum to len(stages)"
+            self.tier_bounds = list(np.cumsum(tier_sizes))
+            self.tier_idx = 0
+            self.active_count = int(self.tier_bounds[0])
+        else:
+            self.tier_bounds = [len(stages)]
+            self.tier_idx = 0
+            self.active_count = len(stages)
 
         # Rolling EMA stats per stage
         self.perfect_ema = np.zeros(len(stages), dtype=np.float64)
@@ -54,20 +72,38 @@ class StageCurriculum:
         self.episodes = np.zeros(len(stages), dtype=np.int64)
         self._key_to_idx = {s.key: i for i, s in enumerate(stages)}
 
+    @property
+    def active_stages(self) -> List[StageSpec]:
+        return self.stages[: self.active_count]
+
     def sample(self) -> Tuple[int, StageSpec]:
-        # Higher priority for stages with low perfect-clear rate or low visit count
-        unsolved = 1.0 - self.perfect_ema
-        novelty = 1.0 / np.sqrt(self.episodes + 1.0)
-        scores = unsolved + 0.5 * novelty
+        n = self.active_count
+        win = self.win_ema[:n]
+        perf = self.perfect_ema[:n]
+        wave = self.wave_ema[:n]
+        eps = self.episodes[:n]
+
+        # Prioritize learnable frontier stages (partial wins or high wave progress)
+        # rather than dumping all rollouts onto 0%-win impossible stages.
+        unperf = 1.0 - perf
+        win_gap = 1.0 - win
+        frontier = 0.6 * (4.0 * win * win_gap) + 0.4 * (win_gap * wave)
+        novelty = 1.0 / np.sqrt(eps + 1.0)
+        scores = 0.5 * unperf + frontier + 0.5 * novelty
+
         logits = scores / max(self.temperature, 1e-4)
         logits -= logits.max()
         probs = np.exp(logits)
         probs /= probs.sum()
-        probs = (1.0 - self.min_prob * len(self.stages)) * probs + self.min_prob
+
+        # Healthy uniform replay floor (35% of mass) prevents catastrophic forgetting
+        min_p = self._fixed_min_prob if self._fixed_min_prob is not None else min(0.15, 0.35 / n)
+        floor_mass = min(0.5, min_p * n)
+        probs = (1.0 - floor_mass) * probs + (floor_mass / n)
         probs = np.clip(probs, 1e-6, None)
         probs /= probs.sum()
 
-        idx = int(self.rng.choice(len(self.stages), p=probs))
+        idx = int(self.rng.choice(n, p=probs))
         return idx, self.stages[idx]
 
     def record(self, stage_idx: int, victory: bool, perfect: bool, wave_frac: float) -> None:
@@ -77,14 +113,42 @@ class StageCurriculum:
         self.perfect_ema[stage_idx] = (1 - alpha) * self.perfect_ema[stage_idx] + alpha * float(perfect)
         self.wave_ema[stage_idx] = (1 - alpha) * self.wave_ema[stage_idx] + alpha * float(wave_frac)
 
+    def maybe_unlock(self) -> Optional[Dict[str, Any]]:
+        """Unlock the next difficulty tier when the active pool meets the mastery gate."""
+        if self.tier_idx + 1 >= len(self.tier_bounds):
+            return None
+        n = self.active_count
+        if int(self.episodes[:n].min()) < self.min_episodes_per_stage:
+            return None
+        active_win = float(self.win_ema[:n].mean())
+        if active_win < self.unlock_win_threshold:
+            return None
+
+        old_count = self.active_count
+        self.tier_idx += 1
+        self.active_count = int(self.tier_bounds[self.tier_idx])
+        return {
+            "tier_idx": self.tier_idx,
+            "old_active": old_count,
+            "new_active": self.active_count,
+            "active_win_ema": active_win,
+            "active_perfect_ema": float(self.perfect_ema[:n].mean()),
+        }
+
     def summary(self) -> Dict[str, Any]:
+        n = self.active_count
         return {
             "num_stages": len(self.stages),
-            "mean_win_ema": float(self.win_ema.mean()),
-            "mean_perfect_ema": float(self.perfect_ema.mean()),
-            "mean_wave_ema": float(self.wave_ema.mean()),
+            "active_stages": n,
+            "tier_idx": self.tier_idx,
+            "num_tiers": len(self.tier_bounds),
+            "mean_win_ema": float(self.win_ema[:n].mean()),
+            "mean_perfect_ema": float(self.perfect_ema[:n].mean()),
+            "mean_wave_ema": float(self.wave_ema[:n].mean()),
+            "global_win_ema": float(self.win_ema.mean()),
+            "global_perfect_ema": float(self.perfect_ema.mean()),
             "total_episodes": int(self.episodes.sum()),
-            "perfect_stages": int((self.perfect_ema >= 0.8).sum()),
+            "perfect_stages": int((self.perfect_ema[:n] >= 0.8).sum()),
         }
 
 
@@ -112,8 +176,8 @@ class ParallelKREnv:
         self,
         num_envs: int,
         curriculum: StageCurriculum,
-        frame_skip: int = 15,
-        max_steps: int = 2400,
+        frame_skip: int = 30,
+        max_steps: Optional[int] = None,
         leak_penalty: float = 2.0,
         base_seed: int = 1000,
     ) -> None:

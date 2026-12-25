@@ -186,8 +186,8 @@ class KingdomRushEnv:
         level_difficulty: int = 3,
         hero: Optional[str] = "hero_gerald",
         upgrade_level: int = 5,
-        frame_skip: int = 15,
-        max_steps: int = 2400,
+        frame_skip: int = 30,
+        max_steps: Optional[int] = None,
         auto_reflex: bool = True,
         leak_penalty: float = 2.0,
     ) -> None:
@@ -200,7 +200,9 @@ class KingdomRushEnv:
             "auto_reflex": auto_reflex,
         }
         self.frame_skip = frame_skip
-        self.max_steps = max_steps
+        # ~25 minutes of in-game time regardless of frame_skip (1500 steps @ frame_skip=30, 3000 @ 15)
+        self.max_steps = max_steps if max_steps is not None else max(1200, int(45000 / max(1, frame_skip)))
+        self.pre_wave_limit = max(12, int(300 / max(1, frame_skip)))
         self.leak_penalty = leak_penalty
 
         self.worker = KRWorkerClient()
@@ -257,15 +259,17 @@ class KingdomRushEnv:
         }
         return obs, info
 
+    def _apply_pre_wave_mask(self, obs: Dict[str, np.ndarray], wave: int) -> None:
+        """Enforce Wave 1 start via op_mask (on-policy, no silent action override)."""
+        if wave == 0 and self._pre_wave_steps >= self.pre_wave_limit and obs["op_mask"][OP_CALL_WAVE]:
+            obs["op_mask"][:] = False
+            obs["op_mask"][OP_CALL_WAVE] = True
+
     def step(
         self, action: Tuple[int, int, int]
     ) -> Tuple[Dict[str, np.ndarray], float, bool, bool, Dict[str, Any]]:
         op, slot, wp = int(action[0]), int(action[1]), int(action[2])
         self._step_count += 1
-
-        # Auto-start Wave 1 if the agent stays in wave 0 prep longer than 20 steps (10s)
-        if self._pre_wave_steps >= 20:
-            op = OP_CALL_WAVE
 
         arr = self.worker.step(op=op, slot=slot, wp=wp, frame_skip=self.frame_skip)
         obs, raw = _unpack_flat(arr, self._static_geom)
@@ -277,19 +281,19 @@ class KingdomRushEnv:
         wave = int(raw["wave"])
         wave_total = max(1, int(raw["wave_total"]))
 
-        # --- O(1)-scaled reward shaping tuned for Perfect Clear (returns in ~[-5.5, +3.0]) ---
+        # --- Mode-normalized O(1)-scaled reward shaping (~[-2.6, +2.8] across Campaign/Heroic/Iron) ---
         reward = 0.0
         enemies_killed = int(raw.get("enemies_killed", 0))
         delta_wave = int(raw.get("delta_wave", 0))
         delta_lives = int(raw.get("delta_lives", 0))
         early_gold = int(raw.get("early_gold", 0))
 
-        # Dense combat & progression shaping (scaled x0.1 for stable critic learning)
-        reward += 0.0015 * enemies_killed
+        # Meaningful combat & normalized wave-progression signal (beats passive stalling)
+        reward += 0.003 * enemies_killed
         if delta_wave > 0:
-            reward += 0.04 * delta_wave
+            reward += 0.40 * (delta_wave / wave_total)
         if early_gold > 0:
-            reward += 0.0005 * early_gold
+            reward += 0.0003 * early_gold
 
         # Tiny anti-spam cost on zero-gold micro ops & anti-churn feedback on selling
         if op in (OP_MOVE_HERO, OP_SET_RALLY):
@@ -297,15 +301,16 @@ class KingdomRushEnv:
         elif op == OP_SELL and raw.get("action_ok", False):
             reward -= 0.015
 
-        # Heavy leak penalty to enforce zero leaks
+        # Max-lives-normalized leak penalty: full wipe costs -leak_penalty in both 20-life Campaign and 1-life Heroic/Iron
         if delta_lives < 0:
-            reward += (0.1 * self.leak_penalty) * delta_lives  # negative
+            reward += self.leak_penalty * (delta_lives / max(1, max_lives))
 
-        # Discourage stalling infinitely before starting wave 1
+        # Track pre-wave prep time and enforce Wave 1 start cleanly via op_mask on the next obs
         if wave == 0:
             self._pre_wave_steps += 1
-            if self._pre_wave_steps > 20:
+            if self._pre_wave_steps > self.pre_wave_limit:
                 reward -= 0.005
+            self._apply_pre_wave_mask(obs, wave)
         else:
             self._pre_wave_steps = 0
 

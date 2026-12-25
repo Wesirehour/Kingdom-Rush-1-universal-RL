@@ -22,8 +22,10 @@ def main():
     p.add_argument("--modes", type=str, default="1,2,3", help="Modes: 1=campaign, 2=heroic, 3=iron")
     p.add_argument("--difficulty", type=int, default=3, help="1=easy, 2=normal, 3=veteran")
     p.add_argument("--hero", type=str, default="hero_gerald")
-    p.add_argument("--hidden-dim", type=int, default=128)
-    p.add_argument("--num-layers", type=int, default=2)
+    p.add_argument("--hidden-dim", type=int, default=None)
+    p.add_argument("--num-layers", type=int, default=None)
+    p.add_argument("--frame-skip", type=int, default=None, help="Override frame_skip (defaults to checkpoint meta or 15)")
+    p.add_argument("--stochastic", action="store_true", help="Sample actions instead of greedy argmax")
     p.add_argument("--out", type=str, default="eval_scorecard.json")
     args = p.parse_args()
 
@@ -33,17 +35,23 @@ def main():
     stages = make_all_kr1_stages(levels=levels, modes=modes, difficulty=args.difficulty, hero=args.hero)
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    policy = SpatialGraphPolicy(hidden_dim=args.hidden_dim, num_heads=4, num_layers=args.num_layers).to(device)
     ckpt = torch.load(args.checkpoint, map_location=device, weights_only=False)
+    meta = ckpt.get("meta", {})
+    hidden_dim = args.hidden_dim if args.hidden_dim is not None else int(meta.get("hidden_dim", 128))
+    num_layers = args.num_layers if args.num_layers is not None else int(meta.get("num_layers", 2))
+    frame_skip = args.frame_skip if args.frame_skip is not None else int(meta.get("frame_skip", 15))
+
+    policy = SpatialGraphPolicy(hidden_dim=hidden_dim, num_heads=4, num_layers=num_layers).to(device)
     policy.load_state_dict(ckpt["model"])
     policy.eval()
 
-    env = KingdomRushEnv(frame_skip=15)
+    env = KingdomRushEnv(frame_skip=frame_skip)
     results = []
     wins = 0
     perfects = 0
 
     try:
+        print(f"Evaluating {args.checkpoint} (frame_skip={frame_skip}, deterministic={not args.stochastic})")
         print(f"{'Stage':>6} {'Mode':<9} {'Result':<9} {'Lives':>7} {'Waves':>7} {'Gold':>6} {'Steps':>6}")
         print("-" * 58)
         for spec in stages:
@@ -53,7 +61,7 @@ def main():
             while not (done or trunc):
                 obs_t = {k: torch.from_numpy(v).unsqueeze(0).to(device) for k, v in obs.items()}
                 with torch.no_grad():
-                    act_t, _, _, _ = policy.get_action_and_value(obs_t, deterministic=True)
+                    act_t, _, _, _ = policy.get_action_and_value(obs_t, deterministic=(not args.stochastic))
                 act = act_t[0].cpu().numpy()
                 obs, _, done, trunc, info = env.step(act)
 
