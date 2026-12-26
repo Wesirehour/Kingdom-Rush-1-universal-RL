@@ -15,7 +15,7 @@ from .protocol import KRWorkerClient
 MAX_SLOTS = 20
 MAX_WPS = 40
 NUM_OPS = 16
-GLOBAL_DIM = 24
+GLOBAL_DIM = 32
 SLOT_DIM = 29
 WP_DIM = 16
 GEOM_DIM = 4

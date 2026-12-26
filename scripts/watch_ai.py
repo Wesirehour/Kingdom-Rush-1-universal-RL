@@ -27,7 +27,7 @@ def main():
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     policy = SpatialGraphPolicy(hidden_dim=args.hidden_dim, num_heads=4, num_layers=args.num_layers).to(device)
     ckpt = torch.load(args.checkpoint, map_location=device, weights_only=False)
-    policy.load_state_dict(ckpt["model"])
+    policy.load_state_dict_compat(ckpt["model"])
     policy.eval()
 
     env = os.environ.copy()

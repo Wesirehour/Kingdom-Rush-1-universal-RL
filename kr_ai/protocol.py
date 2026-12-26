@@ -6,10 +6,22 @@ import shlex
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 import numpy as np
+
+_WORKER_ID_LOCK = threading.Lock()
+_NEXT_WORKER_ID = 0
+
+
+def _alloc_worker_id() -> int:
+    global _NEXT_WORKER_ID
+    with _WORKER_ID_LOCK:
+        wid = _NEXT_WORKER_ID
+        _NEXT_WORKER_ID += 1
+        return wid
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 _HEADLESS_DIR = PROJECT_ROOT / "headless_runtime"
@@ -31,9 +43,11 @@ class KRWorkerClient:
         love_exe: Path = LOVE_EXE,
         game_src: Path = GAME_SRC,
         startup_timeout: Optional[float] = None,
+        worker_id: Optional[int] = None,
     ) -> None:
         self.love_exe = Path(love_exe)
         self.game_src = Path(game_src)
+        self.worker_id = _alloc_worker_id() if worker_id is None else worker_id
         self.startup_timeout = (
             startup_timeout if startup_timeout is not None else (15.0 if sys.platform == "win32" else 30.0)
         )
@@ -66,17 +80,36 @@ class KRWorkerClient:
 
         return [str(self.love_exe), game_arg]
 
+    def _ensure_wine_prefix(self) -> str:
+        """Return an isolated per-worker WINEPREFIX on Linux so each worker has its own wineserver (no IPC lock)."""
+        prefix_root = Path(os.environ.get("KR_WINE_PREFIX_ROOT", "/tmp/kr_wine_workers"))
+        prefix = prefix_root / f"w{self.worker_id}"
+        if not prefix.exists():
+            base = Path(os.environ.get("KR_WINE_BASE_PREFIX", "/tmp/kr_wine_base"))
+            prefix_root.mkdir(parents=True, exist_ok=True)
+            if base.exists():
+                shutil.copytree(base, prefix, symlinks=True, dirs_exist_ok=True)
+        return str(prefix)
+
     def _start(self) -> None:
         env = os.environ.copy()
         env["KR_HEADLESS"] = "1"
         env["KR_ENTRY_SCRIPT"] = "kr_headless_bridge"
+        cmd = self._build_launch_cmd()
         if sys.platform != "win32":
             env.setdefault("WINEDEBUG", "-all")
             env.setdefault("SDL_VIDEODRIVER", "dummy")
             env.setdefault("SDL_AUDIODRIVER", "dummy")
             env.setdefault("DISPLAY", "")
+            # Isolate each Wine worker into its own WINEPREFIX/wineserver to eliminate single-server lock bottleneck
+            if (
+                os.environ.get("KR_SHARED_WINEPREFIX", "0") != "1"
+                and not os.environ.get("WINEPREFIX")
+                and len(cmd) > 0
+                and "wine" in Path(cmd[0]).name.lower()
+            ):
+                env["WINEPREFIX"] = self._ensure_wine_prefix()
 
-        cmd = self._build_launch_cmd()
         self.proc = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,

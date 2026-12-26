@@ -33,7 +33,7 @@ class PPOConfig:
     clip_coef: float = 0.2
     target_kl: float = 0.025      # early-stop PPO epochs when approx_kl > 1.5 * target_kl
     ent_coef: float = 0.01        # starting entropy bonus to keep tower diversity healthy
-    ent_coef_end: float = 0.002   # non-zero final floor to prevent single-tower argmax collapse
+    ent_coef_end: float = 0.003   # non-zero final floor to prevent Barracks/Tesla/Power exploration collapse
     vf_coef: float = 0.5
     max_grad_norm: float = 0.5
     anneal_lr: bool = True
@@ -141,7 +141,7 @@ class MaskablePPOTrainer:
 
     def load_checkpoint(self, path: str) -> None:
         ckpt = torch.load(path, map_location=self.device, weights_only=False)
-        self.policy.load_state_dict(ckpt["model"])
+        self.policy.load_state_dict_compat(ckpt["model"])
         if "optimizer" in ckpt:
             self.optimizer.load_state_dict(ckpt["optimizer"])
         self.global_step = int(ckpt.get("global_step", 0))

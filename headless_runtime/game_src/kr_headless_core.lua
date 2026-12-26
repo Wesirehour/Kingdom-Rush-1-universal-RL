@@ -673,7 +673,67 @@ function M.reset(opts)
     end
 
     M._build_waypoints_and_slots()
+    M._precompute_wave_previews()
     return M.get_observation(true)
+end
+
+-- Precompute upcoming wave enemy composition summaries (O(1) lookup per step)
+function M._precompute_wave_previews()
+    local previews = {}
+    local groups = (M.W and M.W.db and M.W.db.groups) or {}
+    for gi = 1, #groups do
+        local g = groups[gi]
+        local cnt = 0
+        local hp_sum = 0
+        local armor_hp = 0
+        local marmor_hp = 0
+        local fly_hp = 0
+        local fast_hp = 0
+        local has_boss = 0
+        if g and g.waves then
+            for _, w in ipairs(g.waves) do
+                if w and w.spawns then
+                    for _, s in ipairs(w.spawns) do
+                        local n = tonumber(s.max) or 0
+                        if n > 0 then
+                            local cname = s.creep
+                            local tpl = cname and M.E:get_template(cname)
+                            if tpl and tpl.health then
+                                local hp = math.max(1, tpl.health.hp_max or 100)
+                                local thp = hp * n
+                                cnt = cnt + n
+                                hp_sum = hp_sum + thp
+                                armor_hp = armor_hp + thp * (tpl.health.armor or 0)
+                                marmor_hp = marmor_hp + thp * (tpl.health.magic_armor or 0)
+                                if tpl.vis and M.bit.band(tpl.vis.flags or 0, F_FLYING) ~= 0 then
+                                    fly_hp = fly_hp + thp
+                                end
+                                if tpl.vis and M.bit.band(tpl.vis.flags or 0, M.bit.bor(F_BOSS, F_MINIBOSS)) ~= 0 then
+                                    has_boss = 1
+                                end
+                                local spd = (tpl.motion and tpl.motion.max_speed) or 30
+                                if spd >= 45 then
+                                    fast_hp = fast_hp + thp
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        local denom = math.max(hp_sum, 1.0)
+        previews[gi] = {
+            math.min(cnt / 40.0, 2.0),
+            math.log(1 + hp_sum) / 12.0,
+            armor_hp / denom,
+            marmor_hp / denom,
+            fly_hp / denom,
+            has_boss,
+            fast_hp / denom,
+            cnt > 0 and (math.log(1 + hp_sum / cnt) / 9.0) or 0,
+        }
+    end
+    M.wave_previews = previews
 end
 
 -- Execute a factorized action: op (0..15), slot_idx (0-based), wp_idx (0-based)
@@ -853,6 +913,9 @@ function M.get_observation(include_static)
     local lives = store.lives or 0
     local wave_num = store.wave_group_number or 0
     local wave_tot = math.max(1, store.wave_group_total or 1)
+    local next_idx = wave_num + 1
+    local np = (not store.waves_finished and M.wave_previews and M.wave_previews[next_idx])
+        or { 0, 0, 0, 0, 0, 0, 0, 0 }
 
     local global_feat = {
         gold / 500.0,
@@ -879,6 +942,15 @@ function M.get_observation(include_static)
         hero_hp_frac,
         hero_x,
         hero_y,
+        -- Upcoming wave preview (8 dims: count, total_hp, armor, magic_armor, flying, boss, fast, avg_hp)
+        np[1],
+        np[2],
+        np[3],
+        np[4],
+        np[5],
+        np[6],
+        np[7],
+        np[8],
     }
 
     -- 2. Slot features (n_slots x 28) + Slot-level legal action masks
@@ -1207,9 +1279,9 @@ function M.encode_obs_flat(obs)
     push(obs.early_gold or 0)
     push(has_static)
 
-    -- global_feat (24)
+    -- global_feat (32)
     local gf = obs.global_feat
-    for i = 1, 24 do push(gf[i]) end
+    for i = 1, 32 do push(gf[i]) end
 
     -- slot_feat (n_s * 29)
     local sf = obs.slot_feat

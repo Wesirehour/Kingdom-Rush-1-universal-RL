@@ -21,8 +21,8 @@ def parse_args():
         help=(
             "Stage preset: lvl1 (stage 1 vet), mvp (stages 1-4 vet), "
             "campaign12 (L1-12 vet progressive [6,6]), "
-            "campaign (all 26 vet progressive [6,6,6,8]), "
-            "curriculum (all 78 vet progressive [6,6,6,8,12,12,14,14]), "
+            "campaign (all 26 vet fine-grained progressive [6,6,2,2,2,2,2,2,2]), "
+            "curriculum (all 78 vet fine-grained progressive), "
             "all (all 78 vet unlocked immediately)"
         ),
     )
@@ -35,7 +35,7 @@ def parse_args():
     p.add_argument("--minibatch-size", type=int, default=256, help="PPO minibatch size")
     p.add_argument("--lr", type=float, default=3e-4, help="Initial AdamW learning rate")
     p.add_argument("--ent-coef", type=float, default=0.01, help="Initial entropy bonus coefficient")
-    p.add_argument("--ent-coef-end", type=float, default=0.002, help="Final annealed entropy bonus coefficient")
+    p.add_argument("--ent-coef-end", type=float, default=0.003, help="Final annealed entropy bonus coefficient")
     p.add_argument("--target-kl", type=float, default=0.025, help="Target KL divergence for PPO early stopping")
     p.add_argument("--leak-penalty", type=float, default=2.0, help="Normalized full-wipe leak penalty (constant across modes)")
     p.add_argument("--unlock-win", type=float, default=0.70, help="Active-pool win EMA threshold to unlock next tier")
@@ -57,18 +57,28 @@ def build_curriculum_plan(preset: str, hero: str):
         return stages, [6, 6]
     if preset == "campaign":
         stages = make_all_kr1_stages(levels=list(range(1, 27)), modes=[1], difficulty=3, hero=hero)
-        return stages, [6, 6, 6, 8]
+        # Fine-grained +2 unlocking for Elite stages (L13-L26) prevents 0%-win overload
+        return stages, [6, 6, 2, 2, 2, 2, 2, 2, 2]
     if preset == "curriculum":
-        # Continuous 8-tier progressive unlock: Campaign first, then Heroic & Iron
+        # Continuous fine-grained progressive unlock: Campaign (+2 Elite) -> Heroic -> Iron
         tiers = [
             make_all_kr1_stages(levels=list(range(1, 7)), modes=[1], difficulty=3, hero=hero),
             make_all_kr1_stages(levels=list(range(7, 13)), modes=[1], difficulty=3, hero=hero),
-            make_all_kr1_stages(levels=list(range(13, 19)), modes=[1], difficulty=3, hero=hero),
-            make_all_kr1_stages(levels=list(range(19, 27)), modes=[1], difficulty=3, hero=hero),
-            make_all_kr1_stages(levels=list(range(1, 13)), modes=[2], difficulty=3, hero=hero),
-            make_all_kr1_stages(levels=list(range(1, 13)), modes=[3], difficulty=3, hero=hero),
-            make_all_kr1_stages(levels=list(range(13, 27)), modes=[2], difficulty=3, hero=hero),
-            make_all_kr1_stages(levels=list(range(13, 27)), modes=[3], difficulty=3, hero=hero),
+            make_all_kr1_stages(levels=[13, 14], modes=[1], difficulty=3, hero=hero),
+            make_all_kr1_stages(levels=[15, 16], modes=[1], difficulty=3, hero=hero),
+            make_all_kr1_stages(levels=[17, 18], modes=[1], difficulty=3, hero=hero),
+            make_all_kr1_stages(levels=[19, 20], modes=[1], difficulty=3, hero=hero),
+            make_all_kr1_stages(levels=[21, 22], modes=[1], difficulty=3, hero=hero),
+            make_all_kr1_stages(levels=[23, 24], modes=[1], difficulty=3, hero=hero),
+            make_all_kr1_stages(levels=[25, 26], modes=[1], difficulty=3, hero=hero),
+            make_all_kr1_stages(levels=list(range(1, 7)), modes=[2], difficulty=3, hero=hero),
+            make_all_kr1_stages(levels=list(range(7, 13)), modes=[2], difficulty=3, hero=hero),
+            make_all_kr1_stages(levels=list(range(13, 19)), modes=[2], difficulty=3, hero=hero),
+            make_all_kr1_stages(levels=list(range(19, 27)), modes=[2], difficulty=3, hero=hero),
+            make_all_kr1_stages(levels=list(range(1, 7)), modes=[3], difficulty=3, hero=hero),
+            make_all_kr1_stages(levels=list(range(7, 13)), modes=[3], difficulty=3, hero=hero),
+            make_all_kr1_stages(levels=list(range(13, 19)), modes=[3], difficulty=3, hero=hero),
+            make_all_kr1_stages(levels=list(range(19, 27)), modes=[3], difficulty=3, hero=hero),
         ]
         stages = [s for t in tiers for s in t]
         tier_sizes = [len(t) for t in tiers]
@@ -94,7 +104,7 @@ def main():
 
     if args.resume:
         ckpt = torch.load(args.resume, map_location=device, weights_only=False)
-        policy.load_state_dict(ckpt["model"])
+        policy.load_state_dict_compat(ckpt["model"])
         print(f"Loaded weights from {args.resume}", flush=True)
 
     stages, tier_sizes = build_curriculum_plan(args.preset, args.hero)

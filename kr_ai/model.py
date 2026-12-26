@@ -172,6 +172,25 @@ class SpatialGraphPolicy(nn.Module):
         nn.init.orthogonal_(self.op_head.weight, gain=0.01)
         nn.init.orthogonal_(self.value_head[-1].weight, gain=1.0)
 
+    def load_state_dict_compat(self, state_dict: Dict[str, torch.Tensor]) -> None:
+        """Load weights with lossless zero-init expansion if input feature dims grew (e.g. GLOBAL_DIM 24 -> 32)."""
+        cur = self.state_dict()
+        adapted = {}
+        expanded_keys = []
+        for k, v in state_dict.items():
+            if k in cur and v.shape != cur[k].shape and v.ndim == 2 and cur[k].ndim == 2:
+                if v.shape[0] == cur[k].shape[0] and v.shape[1] < cur[k].shape[1]:
+                    new_w = torch.zeros_like(cur[k])
+                    new_w[:, : v.shape[1]] = v.to(new_w.device, dtype=new_w.dtype)
+                    adapted[k] = new_w
+                    expanded_keys.append((k, tuple(v.shape), tuple(cur[k].shape)))
+                    continue
+            adapted[k] = v
+        self.load_state_dict(adapted)
+        if expanded_keys:
+            desc = ", ".join(f"{k}: {a}->{b}" for k, a, b in expanded_keys)
+            print(f"Compat-loaded checkpoint with zero-initialized new feature weights ({desc})", flush=True)
+
     def encode(self, obs: Dict[str, torch.Tensor]) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         g = self.global_enc(obs["global_feat"])  # [B, D]
         s = self.slot_enc(obs["slot_feat"]) + g.unsqueeze(1)  # [B, S, D]

@@ -114,7 +114,7 @@ class StageCurriculum:
         self.wave_ema[stage_idx] = (1 - alpha) * self.wave_ema[stage_idx] + alpha * float(wave_frac)
 
     def maybe_unlock(self) -> Optional[Dict[str, Any]]:
-        """Unlock the next difficulty tier when the active pool meets the mastery gate."""
+        """Unlock the next difficulty tier when the active pool AND latest tier meet the mastery gate."""
         if self.tier_idx + 1 >= len(self.tier_bounds):
             return None
         n = self.active_count
@@ -122,6 +122,12 @@ class StageCurriculum:
             return None
         active_win = float(self.win_ema[:n].mean())
         if active_win < self.unlock_win_threshold:
+            return None
+
+        # Prevent skipping over an unsolved newest tier just because earlier easy stages are at 100%
+        prev_start = 0 if self.tier_idx == 0 else int(self.tier_bounds[self.tier_idx - 1])
+        newest_tier_wins = self.win_ema[prev_start:n]
+        if float((newest_tier_wins >= 0.25).mean()) < 0.50:
             return None
 
         old_count = self.active_count
