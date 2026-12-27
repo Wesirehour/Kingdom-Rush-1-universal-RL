@@ -54,8 +54,24 @@ class KRWorkerClient:
         self.proc: Optional[subprocess.Popen] = None
         self._start()
 
-    def _build_launch_cmd(self) -> List[str]:
-        """Build cross-platform command (native on Windows; wine64 or KR_LOVE_CMD on Linux/Colab)."""
+    def _find_native_luajit20(self) -> Optional[str]:
+        """Find a native Linux/macOS LuaJIT 2.0.x binary (supports \x1bLJ\x01 bytecode without Wine)."""
+        runner = self.game_src / "kr_luajit_runner.lua"
+        if not runner.exists():
+            return None
+        candidates = [
+            os.environ.get("KR_LUAJIT_BIN", "").strip(),
+            "/opt/luajit20/bin/luajit",
+            "/usr/local/bin/luajit-2.0.5",
+            shutil.which("luajit-2.0.5") or "",
+        ]
+        for c in candidates:
+            if c and Path(c).exists():
+                return c
+        return None
+
+    def _build_launch_spec(self):
+        """Return (cmd, cwd, is_wine) for Windows native, Linux native LuaJIT 2.0, or Wine fallback."""
         # Prefer relative 'game_src' when inside cwd so Windows & Wine need zero path translation
         try:
             game_arg = str(self.game_src.relative_to(self.love_exe.parent))
@@ -64,21 +80,31 @@ class KRWorkerClient:
 
         custom_cmd = os.environ.get("KR_LOVE_CMD", "").strip()
         if custom_cmd:
-            return shlex.split(custom_cmd) + [game_arg]
+            return shlex.split(custom_cmd) + [game_arg], str(self.love_exe.parent), False
 
         if sys.platform == "win32":
-            return [str(self.love_exe), game_arg]
+            return [str(self.love_exe), game_arg], str(self.love_exe.parent), False
+
+        # On Linux/Colab: prefer native LuaJIT 2.0.5 (5-10x faster than Wine, zero wineserver overhead!)
+        if os.environ.get("KR_FORCE_WINE", "0") != "1":
+            luajit_bin = self._find_native_luajit20()
+            if luajit_bin:
+                return [luajit_bin, "kr_luajit_runner.lua"], str(self.game_src), False
 
         if self.love_exe.suffix.lower() == ".exe":
             wine_bin = shutil.which("wine64") or shutil.which("wine")
             if not wine_bin:
                 raise RuntimeError(
-                    "Running headless_runtime/love.exe on Linux requires Wine (`apt-get install -y wine64`) "
-                    "or setting KR_LOVE_CMD to a Linux LÖVE 0.10.2 (LuaJIT 2.0) binary."
+                    "No native LuaJIT 2.0 (/opt/luajit20/bin/luajit) or Wine found on Linux. "
+                    "Build LuaJIT 2.0.5 (recommended, 5-10x faster) or `apt-get install -y wine64`."
                 )
-            return [wine_bin, self.love_exe.name, game_arg]
+            return [wine_bin, self.love_exe.name, game_arg], str(self.love_exe.parent), True
 
-        return [str(self.love_exe), game_arg]
+        return [str(self.love_exe), game_arg], str(self.love_exe.parent), False
+
+    def _build_launch_cmd(self) -> List[str]:
+        cmd, _, _ = self._build_launch_spec()
+        return cmd
 
     def _ensure_wine_prefix(self) -> str:
         """Return an isolated per-worker WINEPREFIX on Linux so each worker has its own wineserver (no IPC lock)."""
@@ -95,18 +121,16 @@ class KRWorkerClient:
         env = os.environ.copy()
         env["KR_HEADLESS"] = "1"
         env["KR_ENTRY_SCRIPT"] = "kr_headless_bridge"
-        cmd = self._build_launch_cmd()
+        cmd, cwd, is_wine = self._build_launch_spec()
         if sys.platform != "win32":
             env.setdefault("WINEDEBUG", "-all")
             env.setdefault("SDL_VIDEODRIVER", "dummy")
             env.setdefault("SDL_AUDIODRIVER", "dummy")
             env.setdefault("DISPLAY", "")
-            # Isolate each Wine worker into its own WINEPREFIX/wineserver to eliminate single-server lock bottleneck
             if (
-                os.environ.get("KR_SHARED_WINEPREFIX", "0") != "1"
+                is_wine
+                and os.environ.get("KR_SHARED_WINEPREFIX", "0") != "1"
                 and not os.environ.get("WINEPREFIX")
-                and len(cmd) > 0
-                and "wine" in Path(cmd[0]).name.lower()
             ):
                 env["WINEPREFIX"] = self._ensure_wine_prefix()
 
@@ -116,7 +140,7 @@ class KRWorkerClient:
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             env=env,
-            cwd=str(self.love_exe.parent),
+            cwd=cwd,
             bufsize=65536,
         )
 

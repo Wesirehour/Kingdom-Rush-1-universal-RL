@@ -532,14 +532,22 @@ function M._get_slot_actions(e)
     return actions
 end
 
--- Auto-reflex micro: click frozen/webbed tower overlays and polymorphed sheep (legal instant player clicks)
+-- Auto-reflex micro: click boss tower locks (mod_jt_tower / mod_veznan_tower),
+-- J.T. death finisher (eb_jt when decal_jt_tap is active), and polymorphed sheep.
 function M._auto_reflex_clicks()
     local store = M.store
+    local has_jt_tap = false
+    for _, e in pairs(store.entities) do
+        if e.template_name == "decal_jt_tap" then
+            has_jt_tap = true
+            break
+        end
+    end
     for _, e in pairs(store.entities) do
         if e.ui and e.ui.can_click and not e.tower and not e.tower_holder and not e.hero then
-            local tn = e.template_name or ""
-            if string.find(tn, "sheep") or string.find(tn, "ice") or string.find(tn, "web")
-               or string.find(tn, "block") or string.find(tn, "trap") or string.find(tn, "curse") then
+            if e.required_clicks or e.clicks_to_destroy or e.modifier then
+                e.ui.clicked = true
+            elseif has_jt_tap and e.template_name == "eb_jt" then
                 e.ui.clicked = true
             end
         end

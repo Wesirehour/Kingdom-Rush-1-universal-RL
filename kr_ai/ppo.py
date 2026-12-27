@@ -1,5 +1,6 @@
 """MaskablePPO trainer tailored for RTX 3050 Ti (4GB VRAM) + multi-stage PLR curriculum."""
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -74,35 +75,69 @@ class MaskablePPOTrainer:
         self.writer = SummaryWriter(log_dir=str(self.save_dir / "tb")) if SummaryWriter is not None else None
         self.global_step = 0
         self.update_idx = 0
-        self._eval_env: Optional[KingdomRushEnv] = None
+        self._eval_envs: List[KingdomRushEnv] = []
+        self._eval_pool: Optional[ThreadPoolExecutor] = None
 
     def _run_greedy_eval(self, max_stages: int = 12) -> Dict[str, float]:
-        """Run deterministic greedy evaluation across currently active curriculum stages."""
+        """Run batched parallel deterministic greedy evaluation across active curriculum stages."""
         stages = self.vec_env.curriculum.active_stages
         if len(stages) > max_stages:
             idxs = np.linspace(0, len(stages) - 1, max_stages, dtype=int)
             eval_stages = [stages[i] for i in idxs]
         else:
-            eval_stages = stages
+            eval_stages = list(stages)
 
-        if self._eval_env is None:
-            self._eval_env = KingdomRushEnv(frame_skip=self.vec_env.envs[0].frame_skip)
+        n_workers = min(4, len(eval_stages), max(1, self.cfg.num_envs))
+        if len(self._eval_envs) < n_workers:
+            fskip = self.vec_env.envs[0].frame_skip
+            for _ in range(n_workers - len(self._eval_envs)):
+                self._eval_envs.append(KingdomRushEnv(frame_skip=fskip))
+        if self._eval_pool is None:
+            self._eval_pool = ThreadPoolExecutor(max_workers=n_workers)
 
         self.policy.eval()
         wins = 0
         perfects = 0
-        lives_fracs = []
-        for spec in eval_stages:
-            obs, info = self._eval_env.reset(seed=777, options=spec.to_opts())
-            done = trunc = False
-            while not (done or trunc):
-                obs_t = {k: torch.from_numpy(v).unsqueeze(0).to(self.device) for k, v in obs.items()}
+        lives_fracs: List[float] = []
+
+        # Process eval_stages in parallel batches with single batched GPU forward pass per step
+        for b_start in range(0, len(eval_stages), n_workers):
+            chunk = eval_stages[b_start : b_start + n_workers]
+            k = len(chunk)
+            resets = list(
+                self._eval_pool.map(
+                    lambda idx: self._eval_envs[idx].reset(seed=777, options=chunk[idx].to_opts()),
+                    range(k),
+                )
+            )
+            obs_list = [r[0] for r in resets]
+            active = list(range(k))
+
+            while active:
+                obs_batch = {
+                    key: torch.from_numpy(np.stack([obs_list[i][key] for i in active], axis=0)).to(self.device)
+                    for key in obs_list[0].keys()
+                }
                 with torch.no_grad():
-                    act_t, _, _, _ = self.policy.get_action_and_value(obs_t, deterministic=True)
-                obs, _, done, trunc, info = self._eval_env.step(act_t[0].cpu().numpy())
-            wins += int(info["victory"])
-            perfects += int(info["perfect"])
-            lives_fracs.append(info["lives"] / max(1, info["max_lives"]))
+                    act_t, _, _, _ = self.policy.get_action_and_value(obs_batch, deterministic=True)
+                acts = act_t.cpu().numpy()
+
+                step_res = list(
+                    self._eval_pool.map(
+                        lambda pair: self._eval_envs[pair[0]].step(pair[1]),
+                        zip(active, acts),
+                    )
+                )
+                next_active = []
+                for idx, (n_obs, _, done, trunc, info) in zip(active, step_res):
+                    obs_list[idx] = n_obs
+                    if done or trunc:
+                        wins += int(info["victory"])
+                        perfects += int(info["perfect"])
+                        lives_fracs.append(info["lives"] / max(1, info["max_lives"]))
+                    else:
+                        next_active.append(idx)
+                active = next_active
 
         n = max(1, len(eval_stages))
         return {
@@ -367,9 +402,12 @@ class MaskablePPOTrainer:
                 if update % cfg.save_every_updates == 0 or update == num_updates:
                     self.save_checkpoint("latest.pt")
         finally:
-            if self._eval_env is not None:
-                self._eval_env.close()
-                self._eval_env = None
+            if self._eval_pool is not None:
+                self._eval_pool.shutdown(wait=False)
+                self._eval_pool = None
+            for ev_env in self._eval_envs:
+                ev_env.close()
+            self._eval_envs.clear()
 
         return {
             "global_step": self.global_step,
