@@ -22,9 +22,15 @@ from .env import (
     WP_OPS,
 )
 
-# Precomputed lookup masks for op types
+# Precomputed lookup tables for Joint (Non-Slot-5 + Slot x 11) Action Space
 _SLOT_OP_FLAG = [1 if i in SLOT_OPS else 0 for i in range(NUM_OPS)]
 _WP_OP_FLAG = [1 if i in WP_OPS else 0 for i in range(NUM_OPS)]
+_NON_SLOT_OPS = [i for i in range(NUM_OPS) if i not in SLOT_OPS]  # [0, 1, 13, 14, 15]
+_SLOT_OPS_LIST = [i for i in range(NUM_OPS) if i in SLOT_OPS]     # [2, 3, ..., 12]
+_NUM_NON_SLOT = len(_NON_SLOT_OPS)  # 5
+_NUM_SLOT_OPS = len(_SLOT_OPS_LIST)  # 11
+_OP_TO_NON_SLOT_IDX = [_NON_SLOT_OPS.index(i) if i in _NON_SLOT_OPS else -1 for i in range(NUM_OPS)]
+_OP_TO_SLOT_OP_IDX = [_SLOT_OPS_LIST.index(i) if i in _SLOT_OPS_LIST else -1 for i in range(NUM_OPS)]
 
 
 class SpatialCrossAttention(nn.Module):
@@ -141,12 +147,16 @@ class SpatialGraphPolicy(nn.Module):
             nn.GELU(),
         )
 
-        # Factorized Pointer Action Heads
-        self.op_head = nn.Linear(hidden_dim, NUM_OPS)
+        # Joint (Global-5 + Per-Slot x 11) Primary Action Heads + Waypoint Pointer Head
+        self.global_op_head = nn.Linear(hidden_dim, _NUM_NON_SLOT)
+        self.global_slot_op_bias = nn.Linear(hidden_dim, _NUM_SLOT_OPS)
+        self.slot_op_head = nn.Sequential(
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.LayerNorm(hidden_dim),
+            nn.GELU(),
+            nn.Linear(hidden_dim, _NUM_SLOT_OPS),
+        )
         self.op_embed = nn.Embedding(NUM_OPS, hidden_dim)
-
-        self.slot_ptr_q = nn.Linear(hidden_dim, hidden_dim)
-        self.slot_ptr_k = nn.Linear(hidden_dim, hidden_dim)
 
         self.wp_ptr_q = nn.Linear(hidden_dim, hidden_dim)
         self.wp_ptr_k = nn.Linear(hidden_dim, hidden_dim)
@@ -160,6 +170,10 @@ class SpatialGraphPolicy(nn.Module):
 
         self.register_buffer("slot_op_flag", torch.tensor(_SLOT_OP_FLAG, dtype=torch.bool))
         self.register_buffer("wp_op_flag", torch.tensor(_WP_OP_FLAG, dtype=torch.bool))
+        self.register_buffer("non_slot_ops", torch.tensor(_NON_SLOT_OPS, dtype=torch.long))
+        self.register_buffer("slot_ops_list", torch.tensor(_SLOT_OPS_LIST, dtype=torch.long))
+        self.register_buffer("op_to_non_slot_idx", torch.tensor(_OP_TO_NON_SLOT_IDX, dtype=torch.long))
+        self.register_buffer("op_to_slot_op_idx", torch.tensor(_OP_TO_SLOT_OP_IDX, dtype=torch.long))
 
         self._init_weights()
 
@@ -169,27 +183,48 @@ class SpatialGraphPolicy(nn.Module):
                 nn.init.orthogonal_(m.weight, gain=math.sqrt(2))
                 if m.bias is not None:
                     nn.init.zeros_(m.bias)
-        nn.init.orthogonal_(self.op_head.weight, gain=0.01)
+        nn.init.orthogonal_(self.global_op_head.weight, gain=0.01)
+        nn.init.orthogonal_(self.global_slot_op_bias.weight, gain=0.01)
+        nn.init.orthogonal_(self.slot_op_head[-1].weight, gain=0.01)
         nn.init.orthogonal_(self.value_head[-1].weight, gain=1.0)
 
     def load_state_dict_compat(self, state_dict: Dict[str, torch.Tensor]) -> None:
-        """Load weights with lossless zero-init expansion if input feature dims grew (e.g. GLOBAL_DIM 24 -> 32)."""
+        """Load v2 checkpoints or semi-transfer v1 checkpoints (zero-init new inputs + map old op_head)."""
         cur = self.state_dict()
-        adapted = {}
+        adapted = dict(cur)
         expanded_keys = []
+        notes = []
+
+        # Semi-transfer legacy v1 op_head [16, D] -> global_op_head [5, D] + global_slot_op_bias [11, D]
+        if "op_head.weight" in state_dict and "global_op_head.weight" not in state_dict:
+            old_w = state_dict["op_head.weight"]
+            old_b = state_dict["op_head.bias"]
+            ns_idx = torch.tensor(_NON_SLOT_OPS, dtype=torch.long, device=old_w.device)
+            so_idx = torch.tensor(_SLOT_OPS_LIST, dtype=torch.long, device=old_w.device)
+            adapted["global_op_head.weight"] = old_w[ns_idx].to(cur["global_op_head.weight"].device, dtype=cur["global_op_head.weight"].dtype)
+            adapted["global_op_head.bias"] = old_b[ns_idx].to(cur["global_op_head.bias"].device, dtype=cur["global_op_head.bias"].dtype)
+            adapted["global_slot_op_bias.weight"] = old_w[so_idx].to(cur["global_slot_op_bias.weight"].device, dtype=cur["global_slot_op_bias.weight"].dtype)
+            adapted["global_slot_op_bias.bias"] = old_b[so_idx].to(cur["global_slot_op_bias.bias"].device, dtype=cur["global_slot_op_bias.bias"].dtype)
+            notes.append("semi-transferred v1 op_head -> Joint Slot-Op head (fresh slot_op_head)")
+
         for k, v in state_dict.items():
-            if k in cur and v.shape != cur[k].shape and v.ndim == 2 and cur[k].ndim == 2:
+            if k not in cur:
+                continue
+            if v.shape != cur[k].shape and v.ndim == 2 and cur[k].ndim == 2:
                 if v.shape[0] == cur[k].shape[0] and v.shape[1] < cur[k].shape[1]:
                     new_w = torch.zeros_like(cur[k])
                     new_w[:, : v.shape[1]] = v.to(new_w.device, dtype=new_w.dtype)
                     adapted[k] = new_w
                     expanded_keys.append((k, tuple(v.shape), tuple(cur[k].shape)))
                     continue
-            adapted[k] = v
+            if v.shape == cur[k].shape:
+                adapted[k] = v.to(cur[k].device, dtype=cur[k].dtype)
+
         self.load_state_dict(adapted)
         if expanded_keys:
-            desc = ", ".join(f"{k}: {a}->{b}" for k, a, b in expanded_keys)
-            print(f"Compat-loaded checkpoint with zero-initialized new feature weights ({desc})", flush=True)
+            notes.append("expanded " + ", ".join(f"{k}: {a}->{b}" for k, a, b in expanded_keys))
+        if notes:
+            print("Compat-loaded checkpoint: " + " | ".join(notes), flush=True)
 
     def encode(self, obs: Dict[str, torch.Tensor]) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         g = self.global_enc(obs["global_feat"])  # [B, D]
@@ -242,36 +277,50 @@ class SpatialGraphPolicy(nn.Module):
         h_global, h_slots, h_wps = self.encode(obs)
         value = self.value_head(h_global).squeeze(-1)
 
-        # 1. Sample or evaluate operation type
-        op_logits = self.op_head(h_global)
-        op_dist = _masked_categorical(op_logits, obs["op_mask"].bool())
+        # 1. Joint primary decision over 5 non-slot ops + (MAX_SLOTS x 11) per-slot ops = 225 actions
+        global_op_logits = self.global_op_head(h_global)                         # [B, 5]
+        slot_local_logits = self.slot_op_head(h_slots)                           # [B, S, 11]
+        slot_global_bias = self.global_slot_op_bias(h_global).unsqueeze(1)       # [B, 1, 11]
+        slot_op_logits = (slot_local_logits + slot_global_bias).reshape(B, MAX_SLOTS * _NUM_SLOT_OPS)
+        joint_logits = torch.cat([global_op_logits, slot_op_logits], dim=-1)     # [B, 225]
+
+        non_slot_mask = obs["op_mask"].bool()[:, self.non_slot_ops]              # [B, 5]
+        slot_valid = obs["slot_valid"].bool().unsqueeze(-1)                      # [B, S, 1]
+        slot_op_mask = (
+            obs["slot_mask"].bool()[:, self.slot_ops_list, :].transpose(1, 2) & slot_valid
+        ).contiguous().reshape(B, MAX_SLOTS * _NUM_SLOT_OPS)                     # [B, 220]
+        joint_mask = torch.cat([non_slot_mask, slot_op_mask], dim=-1)            # [B, 225]
+
+        joint_dist = _masked_categorical(joint_logits, joint_mask)
         if action is None:
-            op = op_dist.probs.argmax(dim=-1) if deterministic else op_dist.sample()
+            joint_idx = joint_dist.probs.argmax(dim=-1) if deterministic else joint_dist.sample()
+            is_slot = joint_idx >= _NUM_NON_SLOT
+            ns_idx = joint_idx.clamp(max=_NUM_NON_SLOT - 1)
+            rem = (joint_idx - _NUM_NON_SLOT).clamp(min=0)
+            slot = torch.where(is_slot, rem // _NUM_SLOT_OPS, torch.zeros_like(joint_idx))
+            op = torch.where(is_slot, self.slot_ops_list[rem % _NUM_SLOT_OPS], self.non_slot_ops[ns_idx])
         else:
             op = action[:, 0].long()
+            slot = action[:, 1].long()
+            is_slot = self.slot_op_flag[op]
+            ns_idx = self.op_to_non_slot_idx[op].clamp(min=0)
+            so_idx = self.op_to_slot_op_idx[op].clamp(min=0)
+            joint_idx = torch.where(is_slot, _NUM_NON_SLOT + slot * _NUM_SLOT_OPS + so_idx, ns_idx)
 
-        logp_op = op_dist.log_prob(op)
-        ent_op = op_dist.entropy()
+        logp_joint = joint_dist.log_prob(joint_idx)
+
+        # Chain-rule balanced entropy: H(Op) + 0.05 * H(Slot | Op) prevents high-slot-count ops
+        # (SELL/RALLY) from farming entropy over NOOP while preserving per-slot diversity.
+        probs = joint_dist.probs
+        p_op_all = torch.cat(
+            [probs[:, :_NUM_NON_SLOT], probs[:, _NUM_NON_SLOT:].view(B, MAX_SLOTS, _NUM_SLOT_OPS).sum(dim=1)],
+            dim=-1,
+        )
+        ent_op = -(p_op_all * p_op_all.clamp(min=1e-8).log()).sum(dim=-1)
+        ent_slot_given_op = (joint_dist.entropy() - ent_op).clamp(min=0.0)
         op_emb = self.op_embed(op)
 
-        # 2. Sample or evaluate target slot (conditioned on op)
-        is_slot = self.slot_op_flag[op]  # [B] bool
-        sq = self.slot_ptr_q(h_global + op_emb)  # [B, D]
-        sk = self.slot_ptr_k(h_slots)            # [B, S, D]
-        slot_logits = torch.einsum("bd,bsd->bs", sq, sk) / math.sqrt(self.hidden_dim)
-        slot_mask = obs["slot_mask"].bool()[batch_idx, op]  # [B, S]
-        slot_dist = _masked_categorical(slot_logits, slot_mask)
-
-        if action is None:
-            slot = slot_dist.probs.argmax(dim=-1) if deterministic else slot_dist.sample()
-            slot = torch.where(is_slot, slot, torch.zeros_like(slot))
-        else:
-            slot = action[:, 1].long()
-
-        logp_slot = torch.where(is_slot, slot_dist.log_prob(slot), torch.zeros_like(logp_op))
-        ent_slot = torch.where(is_slot, slot_dist.entropy(), torch.zeros_like(ent_op))
-
-        # 3. Sample or evaluate target waypoint (conditioned on op & selected slot if SET_RALLY)
+        # 2. Sample or evaluate target waypoint (conditioned on op & selected slot if SET_RALLY)
         is_wp = self.wp_op_flag[op]
         is_rally = op == OP_SET_RALLY
 
@@ -295,12 +344,10 @@ class SpatialGraphPolicy(nn.Module):
         else:
             wp = action[:, 2].long()
 
-        logp_wp = torch.where(is_wp, wp_dist.log_prob(wp), torch.zeros_like(logp_op))
+        logp_wp = torch.where(is_wp, wp_dist.log_prob(wp), torch.zeros_like(logp_joint))
         ent_wp = torch.where(is_wp, wp_dist.entropy(), torch.zeros_like(ent_op))
 
         total_action = torch.stack([op, slot, wp], dim=-1) if action is None else action
-        total_logp = logp_op + logp_slot + logp_wp
-        # Keep pointer entropy weights tiny (0.02) so high-branching ops (HERO/RALLY/SELL)
-        # have zero entropy-farming advantage over NOOP/BUILD/UPGRADE.
-        total_ent = ent_op + 0.02 * ent_slot + 0.02 * ent_wp
+        total_logp = logp_joint + logp_wp
+        total_ent = ent_op + 0.05 * ent_slot_given_op + 0.02 * ent_wp
         return total_action, total_logp, total_ent, value

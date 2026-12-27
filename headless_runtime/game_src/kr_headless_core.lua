@@ -101,7 +101,7 @@ function M.bootstrap_engine()
     KR_PATH_ASSETS_ALL_TARGET = "_assets/all-" .. KR_TARGET
     KR_PATH_ASSETS_GAME_TARGET = "_assets/" .. KR_GAME .. "-" .. KR_TARGET
 
-    local log = require("klua.log")
+    log = require("klua.log")
     require("klua.table")
     require("klua.dump")
     require("version")
@@ -685,9 +685,10 @@ function M.reset(opts)
     return M.get_observation(true)
 end
 
--- Precompute upcoming wave enemy composition summaries (O(1) lookup per step)
+-- Precompute upcoming wave enemy composition summaries (global + per-path O(1) lookup per step)
 function M._precompute_wave_previews()
     local previews = {}
+    local path_previews = {}
     local groups = (M.W and M.W.db and M.W.db.groups) or {}
     for gi = 1, #groups do
         local g = groups[gi]
@@ -698,8 +699,15 @@ function M._precompute_wave_previews()
         local fly_hp = 0
         local fast_hp = 0
         local has_boss = 0
+        local by_pi = {}
         if g and g.waves then
             for _, w in ipairs(g.waves) do
+                local pi = (w and w.path_index) or 1
+                local pp = by_pi[pi]
+                if not pp then
+                    pp = { hp = 0, arm = 0, marm = 0, fly_fast = 0 }
+                    by_pi[pi] = pp
+                end
                 if w and w.spawns then
                     for _, s in ipairs(w.spawns) do
                         local n = tonumber(s.max) or 0
@@ -709,19 +717,26 @@ function M._precompute_wave_previews()
                             if tpl and tpl.health then
                                 local hp = math.max(1, tpl.health.hp_max or 100)
                                 local thp = hp * n
+                                local arm = tpl.health.armor or 0
+                                local marm = tpl.health.magic_armor or 0
+                                local is_fly = (tpl.vis and M.bit.band(tpl.vis.flags or 0, F_FLYING) ~= 0)
+                                local is_boss = (tpl.vis and M.bit.band(tpl.vis.flags or 0, M.bit.bor(F_BOSS, F_MINIBOSS)) ~= 0)
+                                local spd = (tpl.motion and tpl.motion.max_speed) or 30
+                                local is_fast = (spd >= 45)
+
                                 cnt = cnt + n
                                 hp_sum = hp_sum + thp
-                                armor_hp = armor_hp + thp * (tpl.health.armor or 0)
-                                marmor_hp = marmor_hp + thp * (tpl.health.magic_armor or 0)
-                                if tpl.vis and M.bit.band(tpl.vis.flags or 0, F_FLYING) ~= 0 then
-                                    fly_hp = fly_hp + thp
-                                end
-                                if tpl.vis and M.bit.band(tpl.vis.flags or 0, M.bit.bor(F_BOSS, F_MINIBOSS)) ~= 0 then
-                                    has_boss = 1
-                                end
-                                local spd = (tpl.motion and tpl.motion.max_speed) or 30
-                                if spd >= 45 then
-                                    fast_hp = fast_hp + thp
+                                armor_hp = armor_hp + thp * arm
+                                marmor_hp = marmor_hp + thp * marm
+                                if is_fly then fly_hp = fly_hp + thp end
+                                if is_boss then has_boss = 1 end
+                                if is_fast then fast_hp = fast_hp + thp end
+
+                                pp.hp = pp.hp + thp
+                                pp.arm = pp.arm + thp * arm
+                                pp.marm = pp.marm + thp * marm
+                                if is_fly or is_fast then
+                                    pp.fly_fast = pp.fly_fast + thp
                                 end
                             end
                         end
@@ -740,8 +755,20 @@ function M._precompute_wave_previews()
             fast_hp / denom,
             cnt > 0 and (math.log(1 + hp_sum / cnt) / 9.0) or 0,
         }
+        local p_map = {}
+        for pi, pp in pairs(by_pi) do
+            local pd = math.max(pp.hp, 1.0)
+            p_map[pi] = {
+                math.log(1 + pp.hp) / 12.0,
+                pp.arm / pd,
+                pp.marm / pd,
+                pp.fly_fast / pd,
+            }
+        end
+        path_previews[gi] = p_map
     end
     M.wave_previews = previews
+    M.wave_path_previews = path_previews
 end
 
 -- Execute a factorized action: op (0..15), slot_idx (0-based), wp_idx (0-based)
@@ -924,6 +951,25 @@ function M.get_observation(include_static)
     local next_idx = wave_num + 1
     local np = (not store.waves_finished and M.wave_previews and M.wave_previews[next_idx])
         or { 0, 0, 0, 0, 0, 0, 0, 0 }
+    local npp_map = (not store.waves_finished and M.wave_path_previews and M.wave_path_previews[next_idx]) or nil
+
+    -- Count current 4-family tower composition normalized by total map slots
+    local c_arch, c_barr, c_mage, c_eng = 0, 0, 0, 0
+    for si = 1, n_slots do
+        local e = resolved[si]
+        local ttype = (e and e.tower and e.tower.type) or "holder"
+        local fam = TOWER_FAMILY_IDX[ttype] or 14
+        if fam == 2 or fam == 6 or fam == 7 then
+            c_arch = c_arch + 1
+        elseif fam == 3 or fam == 8 or fam == 9 then
+            c_barr = c_barr + 1
+        elseif fam == 4 or fam == 10 or fam == 11 then
+            c_mage = c_mage + 1
+        elseif fam == 5 or fam == 12 or fam == 13 then
+            c_eng = c_eng + 1
+        end
+    end
+    local slot_denom = math.max(1, n_slots)
 
     local global_feat = {
         gold / 500.0,
@@ -959,6 +1005,11 @@ function M.get_observation(include_static)
         np[6],
         np[7],
         np[8],
+        -- Current 4-family tower composition fractions (4 dims: archer, barrack, mage, engineer)
+        c_arch / slot_denom,
+        c_barr / slot_denom,
+        c_mage / slot_denom,
+        c_eng / slot_denom,
     }
 
     -- 2. Slot features (n_slots x 28) + Slot-level legal action masks
@@ -1188,6 +1239,7 @@ function M.get_observation(include_static)
         local hp = wp_e_hp[wi]
         local denom = math.max(hp, 1.0)
         local cnt = wp_e_cnt[wi]
+        local pp = (npp_map and w.pi and npp_map[w.pi]) or { 0, 0, 0, 0 }
         wp_feat[wi] = {
             w.x / REF_W,
             w.y / REF_H,
@@ -1205,6 +1257,11 @@ function M.get_observation(include_static)
             wp_e_unblocked_hp[wi] / denom,
             math.log(1 + wp_ally_hp[wi]) / 8.0,
             wp_hero_here[wi],
+            -- Per-path next-wave preview (4 dims: active_hp_log, armor, magic_armor, fly_or_fast)
+            pp[1],
+            pp[2],
+            pp[3],
+            pp[4],
         }
 
         local hero_can_move = (hero_alive == 1 and (store.tick_ts or 0) >= (M.hero_move_ready_ts or 0))
@@ -1287,9 +1344,9 @@ function M.encode_obs_flat(obs)
     push(obs.early_gold or 0)
     push(has_static)
 
-    -- global_feat (32)
+    -- global_feat (36)
     local gf = obs.global_feat
-    for i = 1, 32 do push(gf[i]) end
+    for i = 1, 36 do push(gf[i]) end
 
     -- slot_feat (n_s * 29)
     local sf = obs.slot_feat
@@ -1298,11 +1355,11 @@ function M.encode_obs_flat(obs)
         for j = 1, 29 do push(row[j]) end
     end
 
-    -- wp_feat (n_w * 16)
+    -- wp_feat (n_w * 20)
     local wf = obs.wp_feat
     for wi = 1, n_w do
         local row = wf[wi]
-        for j = 1, 16 do push(row[j]) end
+        for j = 1, 20 do push(row[j]) end
     end
 
     -- op_mask (16)

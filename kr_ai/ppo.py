@@ -329,15 +329,15 @@ class MaskablePPOTrainer:
                     if early_stopped or (cfg.target_kl > 0 and np.mean(epoch_kls) > 1.5 * cfg.target_kl):
                         break
 
-                # Check progressive frontier unlock after rollout + update
+                # Check progressive frontier / difficulty-ladder unlock after rollout + update
                 unlock_info = self.vec_env.curriculum.maybe_unlock()
                 if unlock_info is not None:
                     old_tier = unlock_info["tier_idx"]
                     self.save_checkpoint(f"tier{old_tier}_mastered.pt")
                     print(
-                        f"  *** [CURRICULUM UNLOCK @ Step {self.global_step}] "
-                        f"Active stages: {unlock_info['old_active']} -> {unlock_info['new_active']}/{len(self.vec_env.curriculum.stages)} "
-                        f"(prev active win={unlock_info['active_win_ema']*100:.1f}% perf={unlock_info['active_perfect_ema']*100:.1f}%) ***",
+                        f"  *** [CURRICULUM UNLOCK @ Step {self.global_step} | Tier {old_tier}/{len(self.vec_env.curriculum.tier_bounds)}] "
+                        f"Active stages: {unlock_info['old_active']} -> {unlock_info['new_active']}/{self.vec_env.curriculum._num_unique_stages} "
+                        f"(cov={unlock_info['difficulty_coverage']*100:.1f}%, prev win={unlock_info['active_win_ema']*100:.1f}% perf={unlock_info['active_perfect_ema']*100:.1f}%) ***",
                         flush=True,
                     )
 
@@ -377,8 +377,8 @@ class MaskablePPOTrainer:
                     ev = self._run_greedy_eval()
                     csum = self.vec_env.curriculum.summary()
                     raw_eval_score = 0.50 * ev["eval_perfect"] + 0.35 * ev["eval_win"] + 0.15 * ev["eval_lives_frac"]
-                    # Weight by unlocked curriculum coverage so unlocking a harder tier smoothly tracks global progress
-                    global_eval_score = (ev["eval_active_stages"] / max(1, csum["num_stages"])) * raw_eval_score
+                    # Weight by difficulty-scaled curriculum coverage (Veteran > Normal > Easy)
+                    global_eval_score = csum["difficulty_coverage"] * raw_eval_score
                     plr_gwin = csum["global_win_ema"]
                     print(
                         f"  >>> [GREEDY EVAL @ Step {self.global_step} | {ev['eval_num_evaluated']}/{ev['eval_active_stages']} active stages] "

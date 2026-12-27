@@ -17,11 +17,12 @@ def parse_args():
         "--preset",
         type=str,
         default="campaign12",
-        choices=["lvl1", "mvp", "campaign12", "breakthrough", "campaign", "all", "curriculum"],
+        choices=["lvl1", "mvp", "campaign12", "breakthrough", "elite_ladder", "campaign", "all", "curriculum"],
         help=(
             "Stage preset: lvl1 (stage 1 vet), mvp (stages 1-4 vet), "
             "campaign12 (L1-12 vet progressive [6,6]), "
-            "breakthrough (L6,8-14 vet focused breakthrough on L12/L13/L14), "
+            "breakthrough (L6,8-14 vet focused), "
+            "elite_ladder (L1-26 Easy->Normal->Veteran auto-retiring difficulty ladder), "
             "campaign (all 26 vet fine-grained progressive [6,6,2,2,2,2,2,2,2]), "
             "curriculum (all 78 vet fine-grained progressive), "
             "all (all 78 vet unlocked immediately)"
@@ -60,6 +61,26 @@ def build_curriculum_plan(preset: str, hero: str):
         # Focused breakthrough pool: retain L6,8-11 (incl. fixed L9) while breaking L12/L13/L14 magic-resist walls
         stages = make_all_kr1_stages(levels=[6, 8, 9, 10, 11, 12, 13, 14], modes=[1], difficulty=3, hero=hero)
         return stages, None
+    if preset == "elite_ladder":
+        # Auto-retiring difficulty ladder (Easy -> Normal -> Veteran per elite block) to break 0%-win sparse-reward deadlocks!
+        tiers = [
+            make_all_kr1_stages(levels=list(range(1, 12)), modes=[1], difficulty=3, hero=hero)
+            + make_all_kr1_stages(levels=[12, 13, 14], modes=[1], difficulty=1, hero=hero),
+            make_all_kr1_stages(levels=[12, 13, 14], modes=[1], difficulty=2, hero=hero),
+            make_all_kr1_stages(levels=[12, 13, 14], modes=[1], difficulty=3, hero=hero),
+            make_all_kr1_stages(levels=[15, 16, 17, 18], modes=[1], difficulty=1, hero=hero),
+            make_all_kr1_stages(levels=[15, 16, 17, 18], modes=[1], difficulty=2, hero=hero),
+            make_all_kr1_stages(levels=[15, 16, 17, 18], modes=[1], difficulty=3, hero=hero),
+            make_all_kr1_stages(levels=[19, 20, 21, 22], modes=[1], difficulty=1, hero=hero),
+            make_all_kr1_stages(levels=[19, 20, 21, 22], modes=[1], difficulty=2, hero=hero),
+            make_all_kr1_stages(levels=[19, 20, 21, 22], modes=[1], difficulty=3, hero=hero),
+            make_all_kr1_stages(levels=[23, 24, 25, 26], modes=[1], difficulty=1, hero=hero),
+            make_all_kr1_stages(levels=[23, 24, 25, 26], modes=[1], difficulty=2, hero=hero),
+            make_all_kr1_stages(levels=[23, 24, 25, 26], modes=[1], difficulty=3, hero=hero),
+        ]
+        stages = [s for t in tiers for s in t]
+        tier_sizes = [len(t) for t in tiers]
+        return stages, tier_sizes
     if preset == "campaign":
         stages = make_all_kr1_stages(levels=list(range(1, 27)), modes=[1], difficulty=3, hero=hero)
         # Fine-grained +2 unlocking for Elite stages (L13-L26) prevents 0%-win overload

@@ -71,17 +71,42 @@ class StageCurriculum:
         self.wave_ema = np.zeros(len(stages), dtype=np.float64)
         self.episodes = np.zeros(len(stages), dtype=np.int64)
         self._key_to_idx = {s.key: i for i, s in enumerate(stages)}
+        self._num_unique_stages = len({(s.level_idx, s.level_mode) for s in stages})
+
+    def _active_indices(self) -> np.ndarray:
+        """Return indices < active_count, auto-retiring lower difficulties once a higher difficulty is unlocked."""
+        best_diff: Dict[Tuple[int, int], int] = {}
+        for i in range(self.active_count):
+            s = self.stages[i]
+            lm = (s.level_idx, s.level_mode)
+            if s.level_difficulty > best_diff.get(lm, -1):
+                best_diff[lm] = s.level_difficulty
+        return np.asarray(
+            [
+                i
+                for i in range(self.active_count)
+                if self.stages[i].level_difficulty == best_diff[(self.stages[i].level_idx, self.stages[i].level_mode)]
+            ],
+            dtype=np.int64,
+        )
 
     @property
     def active_stages(self) -> List[StageSpec]:
-        return self.stages[: self.active_count]
+        return [self.stages[int(i)] for i in self._active_indices()]
+
+    def difficulty_coverage(self) -> float:
+        """Weighted coverage in (0, 1]: Easy=1/3, Normal=2/3, Veteran=1.0 per unique (level, mode)."""
+        act = self._active_indices()
+        weighted = sum(self.stages[int(i)].level_difficulty / 3.0 for i in act)
+        return float(weighted / max(1, self._num_unique_stages))
 
     def sample(self) -> Tuple[int, StageSpec]:
-        n = self.active_count
-        win = self.win_ema[:n]
-        perf = self.perfect_ema[:n]
-        wave = self.wave_ema[:n]
-        eps = self.episodes[:n]
+        act = self._active_indices()
+        n = len(act)
+        win = self.win_ema[act]
+        perf = self.perfect_ema[act]
+        wave = self.wave_ema[act]
+        eps = self.episodes[act]
 
         # Prioritize learnable frontier stages (partial wins or high wave progress)
         # rather than dumping all rollouts onto 0%-win impossible stages.
@@ -103,7 +128,8 @@ class StageCurriculum:
         probs = np.clip(probs, 1e-6, None)
         probs /= probs.sum()
 
-        idx = int(self.rng.choice(n, p=probs))
+        choice = int(self.rng.choice(n, p=probs))
+        idx = int(act[choice])
         return idx, self.stages[idx]
 
     def record(self, stage_idx: int, victory: bool, perfect: bool, wave_frac: float) -> None:
@@ -114,47 +140,50 @@ class StageCurriculum:
         self.wave_ema[stage_idx] = (1 - alpha) * self.wave_ema[stage_idx] + alpha * float(wave_frac)
 
     def maybe_unlock(self) -> Optional[Dict[str, Any]]:
-        """Unlock the next difficulty tier when the active pool AND latest tier meet the mastery gate."""
+        """Unlock the next difficulty/stage tier when the active pool AND latest tier meet the mastery gate."""
         if self.tier_idx + 1 >= len(self.tier_bounds):
             return None
-        n = self.active_count
-        if int(self.episodes[:n].min()) < self.min_episodes_per_stage:
+        act = self._active_indices()
+        if int(self.episodes[act].min()) < self.min_episodes_per_stage:
             return None
-        active_win = float(self.win_ema[:n].mean())
+        active_win = float(self.win_ema[act].mean())
         if active_win < self.unlock_win_threshold:
             return None
 
         # Prevent skipping over an unsolved newest tier just because earlier easy stages are at 100%
         prev_start = 0 if self.tier_idx == 0 else int(self.tier_bounds[self.tier_idx - 1])
-        newest_tier_wins = self.win_ema[prev_start:n]
+        newest_tier_wins = self.win_ema[prev_start : self.active_count]
         if float((newest_tier_wins >= 0.25).mean()) < 0.50:
             return None
 
-        old_count = self.active_count
+        old_active = len(act)
         self.tier_idx += 1
         self.active_count = int(self.tier_bounds[self.tier_idx])
+        new_act = self._active_indices()
         return {
             "tier_idx": self.tier_idx,
-            "old_active": old_count,
-            "new_active": self.active_count,
+            "old_active": old_active,
+            "new_active": len(new_act),
+            "difficulty_coverage": self.difficulty_coverage(),
             "active_win_ema": active_win,
-            "active_perfect_ema": float(self.perfect_ema[:n].mean()),
+            "active_perfect_ema": float(self.perfect_ema[act].mean()),
         }
 
     def summary(self) -> Dict[str, Any]:
-        n = self.active_count
+        act = self._active_indices()
         return {
-            "num_stages": len(self.stages),
-            "active_stages": n,
+            "num_stages": self._num_unique_stages,
+            "active_stages": len(act),
             "tier_idx": self.tier_idx,
             "num_tiers": len(self.tier_bounds),
-            "mean_win_ema": float(self.win_ema[:n].mean()),
-            "mean_perfect_ema": float(self.perfect_ema[:n].mean()),
-            "mean_wave_ema": float(self.wave_ema[:n].mean()),
-            "global_win_ema": float(self.win_ema.mean()),
-            "global_perfect_ema": float(self.perfect_ema.mean()),
+            "difficulty_coverage": self.difficulty_coverage(),
+            "mean_win_ema": float(self.win_ema[act].mean()),
+            "mean_perfect_ema": float(self.perfect_ema[act].mean()),
+            "mean_wave_ema": float(self.wave_ema[act].mean()),
+            "global_win_ema": float(self.win_ema[act].mean() * self.difficulty_coverage()),
+            "global_perfect_ema": float(self.perfect_ema[act].mean() * self.difficulty_coverage()),
             "total_episodes": int(self.episodes.sum()),
-            "perfect_stages": int((self.perfect_ema[:n] >= 0.8).sum()),
+            "perfect_stages": int((self.perfect_ema[act] >= 0.8).sum()),
         }
 
 
