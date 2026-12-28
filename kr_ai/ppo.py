@@ -337,7 +337,8 @@ class MaskablePPOTrainer:
                     print(
                         f"  *** [CURRICULUM UNLOCK @ Step {self.global_step} | Tier {old_tier}/{len(self.vec_env.curriculum.tier_bounds)}] "
                         f"Active stages: {unlock_info['old_active']} -> {unlock_info['new_active']}/{self.vec_env.curriculum._num_unique_stages} "
-                        f"(cov={unlock_info['difficulty_coverage']*100:.1f}%, prev win={unlock_info['active_win_ema']*100:.1f}% perf={unlock_info['active_perfect_ema']*100:.1f}%) ***",
+                        f"(cov={unlock_info['difficulty_coverage']*100:.1f}%, prev win={unlock_info['active_win_ema']*100:.1f}% "
+                        f"min_tier_win={unlock_info.get('newest_tier_min_win', 0.0)*100:.1f}% perf={unlock_info['active_perfect_ema']*100:.1f}%) ***",
                         flush=True,
                     )
 

@@ -17,11 +17,12 @@ def parse_args():
         "--preset",
         type=str,
         default="campaign12",
-        choices=["lvl1", "mvp", "campaign12", "breakthrough", "elite_ladder", "campaign", "all", "curriculum"],
+        choices=["lvl1", "mvp", "campaign12", "breakthrough", "focus_12_14", "elite_ladder", "campaign", "all", "curriculum"],
         help=(
             "Stage preset: lvl1 (stage 1 vet), mvp (stages 1-4 vet), "
             "campaign12 (L1-12 vet progressive [6,6]), "
             "breakthrough (L6,8-14 vet focused), "
+            "focus_12_14 (compact 6-stage ladder: L8,10,11 vet + L12-14 Normal->Veteran), "
             "elite_ladder (L1-26 Easy->Normal->Veteran auto-retiring difficulty ladder), "
             "campaign (all 26 vet fine-grained progressive [6,6,2,2,2,2,2,2,2]), "
             "curriculum (all 78 vet fine-grained progressive), "
@@ -41,6 +42,12 @@ def parse_args():
     p.add_argument("--target-kl", type=float, default=0.025, help="Target KL divergence for PPO early stopping")
     p.add_argument("--leak-penalty", type=float, default=2.0, help="Normalized full-wipe leak penalty (constant across modes)")
     p.add_argument("--unlock-win", type=float, default=0.70, help="Active-pool win EMA threshold to unlock next tier")
+    p.add_argument(
+        "--min-tier-win",
+        type=float,
+        default=None,
+        help="Minimum per-stage win EMA required for EVERY stage in newest tier before unlocking (default: 0.40 for focus_12_14, 0.0 otherwise)",
+    )
     p.add_argument("--hero", type=str, default="hero_gerald", help="Hero template name (e.g. hero_gerald, hero_elora, hero_ignus, hero_oni)")
     p.add_argument("--save-dir", type=str, default="checkpoints/run1", help="Checkpoint output directory")
     p.add_argument("--resume", type=str, default=None, help="Path to checkpoint .pt to resume weights from")
@@ -61,6 +68,17 @@ def build_curriculum_plan(preset: str, hero: str):
         # Focused breakthrough pool: retain L6,8-11 (incl. fixed L9) while breaking L12/L13/L14 magic-resist walls
         stages = make_all_kr1_stages(levels=[6, 8, 9, 10, 11, 12, 13, 14], modes=[1], difficulty=3, hero=hero)
         return stages, None
+    if preset == "focus_12_14":
+        # Compact 6-stage difficulty ladder: drop already-mastered L1-L7 so 100% of rollouts target
+        # L8,10,11 Veteran (anti-forgetting) + L12-L14 Normal -> auto-retiring Veteran.
+        tiers = [
+            make_all_kr1_stages(levels=[8, 10, 11], modes=[1], difficulty=3, hero=hero)
+            + make_all_kr1_stages(levels=[12, 13, 14], modes=[1], difficulty=2, hero=hero),
+            make_all_kr1_stages(levels=[12, 13, 14], modes=[1], difficulty=3, hero=hero),
+        ]
+        stages = [s for t in tiers for s in t]
+        tier_sizes = [len(t) for t in tiers]
+        return stages, tier_sizes
     if preset == "elite_ladder":
         # Auto-retiring difficulty ladder (Easy -> Normal -> Veteran per elite block) to break 0%-win sparse-reward deadlocks!
         tiers = [
@@ -134,7 +152,15 @@ def main():
         print(f"Loaded weights from {args.resume}", flush=True)
 
     stages, tier_sizes = build_curriculum_plan(args.preset, args.hero)
-    tier_desc = f"progressive tiers={tier_sizes}, unlock_win={args.unlock_win:.2f}" if tier_sizes else "all active"
+    min_tier_win = args.min_tier_win
+    if min_tier_win is None:
+        min_tier_win = 0.40 if args.preset == "focus_12_14" else 0.0
+    min_eps_per_stage = 15 if min_tier_win > 0.0 else 12
+    tier_desc = (
+        f"progressive tiers={tier_sizes}, unlock_win={args.unlock_win:.2f}, min_tier_win={min_tier_win:.2f}"
+        if tier_sizes
+        else "all active"
+    )
     print(
         f"\n================ Preset {args.preset} ({len(stages)} stages, {tier_desc}, {args.total_steps:,} steps) ================",
         flush=True,
@@ -144,6 +170,8 @@ def main():
         stages,
         tier_sizes=tier_sizes,
         unlock_win_threshold=args.unlock_win,
+        min_tier_stage_win=min_tier_win,
+        min_episodes_per_stage=min_eps_per_stage,
         seed=args.seed,
     )
     vec = ParallelKREnv(

@@ -44,6 +44,7 @@ class StageCurriculum:
         min_prob: Optional[float] = None,
         tier_sizes: Optional[List[int]] = None,
         unlock_win_threshold: float = 0.70,
+        min_tier_stage_win: float = 0.0,
         min_episodes_per_stage: int = 12,
         seed: int = 42,
     ) -> None:
@@ -52,6 +53,7 @@ class StageCurriculum:
         self.temperature = temperature
         self._fixed_min_prob = min_prob
         self.unlock_win_threshold = unlock_win_threshold
+        self.min_tier_stage_win = min_tier_stage_win
         self.min_episodes_per_stage = min_episodes_per_stage
         self.rng = np.random.default_rng(seed)
 
@@ -153,7 +155,11 @@ class StageCurriculum:
         # Prevent skipping over an unsolved newest tier just because earlier easy stages are at 100%
         prev_start = 0 if self.tier_idx == 0 else int(self.tier_bounds[self.tier_idx - 1])
         newest_tier_wins = self.win_ema[prev_start : self.active_count]
-        if float((newest_tier_wins >= 0.25).mean()) < 0.50:
+        newest_tier_min_win = float(newest_tier_wins.min())
+        if self.min_tier_stage_win > 0.0:
+            if newest_tier_min_win < self.min_tier_stage_win:
+                return None
+        elif float((newest_tier_wins >= 0.25).mean()) < 0.50:
             return None
 
         old_active = len(act)
@@ -167,6 +173,7 @@ class StageCurriculum:
             "difficulty_coverage": self.difficulty_coverage(),
             "active_win_ema": active_win,
             "active_perfect_ema": float(self.perfect_ema[act].mean()),
+            "newest_tier_min_win": newest_tier_min_win,
         }
 
     def summary(self) -> Dict[str, Any]:
