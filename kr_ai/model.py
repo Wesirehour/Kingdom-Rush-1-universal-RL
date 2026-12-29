@@ -292,13 +292,30 @@ class SpatialGraphPolicy(nn.Module):
         joint_mask = torch.cat([non_slot_mask, slot_op_mask], dim=-1)            # [B, 225]
 
         joint_dist = _masked_categorical(joint_logits, joint_mask)
+        probs = joint_dist.probs
+        p_slot_grid = probs[:, _NUM_NON_SLOT:].view(B, MAX_SLOTS, _NUM_SLOT_OPS)
+        p_op_all = torch.cat([probs[:, :_NUM_NON_SLOT], p_slot_grid.sum(dim=1)], dim=-1)
+
         if action is None:
-            joint_idx = joint_dist.probs.argmax(dim=-1) if deterministic else joint_dist.sample()
-            is_slot = joint_idx >= _NUM_NON_SLOT
-            ns_idx = joint_idx.clamp(max=_NUM_NON_SLOT - 1)
-            rem = (joint_idx - _NUM_NON_SLOT).clamp(min=0)
-            slot = torch.where(is_slot, rem // _NUM_SLOT_OPS, torch.zeros_like(joint_idx))
-            op = torch.where(is_slot, self.slot_ops_list[rem % _NUM_SLOT_OPS], self.non_slot_ops[ns_idx])
+            if deterministic:
+                # Hierarchical marginal-op greedy decoding: compare each global op against the
+                # total marginal probability of each slot-op (summed over valid slots) so NOOP
+                # never overrides a high-probability build/upgrade spread across many slots.
+                op_cat = p_op_all.argmax(dim=-1)
+                is_slot = op_cat >= _NUM_NON_SLOT
+                ns_idx = op_cat.clamp(max=_NUM_NON_SLOT - 1)
+                so_idx = (op_cat - _NUM_NON_SLOT).clamp(min=0)
+                best_slot = p_slot_grid[batch_idx, :, so_idx].argmax(dim=-1)
+                slot = torch.where(is_slot, best_slot, torch.zeros_like(op_cat))
+                op = torch.where(is_slot, self.slot_ops_list[so_idx], self.non_slot_ops[ns_idx])
+                joint_idx = torch.where(is_slot, _NUM_NON_SLOT + slot * _NUM_SLOT_OPS + so_idx, ns_idx)
+            else:
+                joint_idx = joint_dist.sample()
+                is_slot = joint_idx >= _NUM_NON_SLOT
+                ns_idx = joint_idx.clamp(max=_NUM_NON_SLOT - 1)
+                rem = (joint_idx - _NUM_NON_SLOT).clamp(min=0)
+                slot = torch.where(is_slot, rem // _NUM_SLOT_OPS, torch.zeros_like(joint_idx))
+                op = torch.where(is_slot, self.slot_ops_list[rem % _NUM_SLOT_OPS], self.non_slot_ops[ns_idx])
         else:
             op = action[:, 0].long()
             slot = action[:, 1].long()
@@ -311,11 +328,6 @@ class SpatialGraphPolicy(nn.Module):
 
         # Chain-rule balanced entropy: H(Op) + 0.05 * H(Slot | Op) prevents high-slot-count ops
         # (SELL/RALLY) from farming entropy over NOOP while preserving per-slot diversity.
-        probs = joint_dist.probs
-        p_op_all = torch.cat(
-            [probs[:, :_NUM_NON_SLOT], probs[:, _NUM_NON_SLOT:].view(B, MAX_SLOTS, _NUM_SLOT_OPS).sum(dim=1)],
-            dim=-1,
-        )
         ent_op = -(p_op_all * p_op_all.clamp(min=1e-8).log()).sum(dim=-1)
         ent_slot_given_op = (joint_dist.entropy() - ent_op).clamp(min=0.0)
         op_emb = self.op_embed(op)

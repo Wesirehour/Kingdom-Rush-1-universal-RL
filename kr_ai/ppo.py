@@ -169,6 +169,7 @@ class MaskablePPOTrainer:
                 "episodes": self.vec_env.curriculum.episodes,
                 "active_count": self.vec_env.curriculum.active_count,
                 "tier_idx": self.vec_env.curriculum.tier_idx,
+                "unlocked": self.vec_env.curriculum.unlocked,
             },
         }, tmp_path)
         os.replace(tmp_path, path)
@@ -329,18 +330,26 @@ class MaskablePPOTrainer:
                     if early_stopped or (cfg.target_kl > 0 and np.mean(epoch_kls) > 1.5 * cfg.target_kl):
                         break
 
-                # Check progressive frontier / difficulty-ladder unlock after rollout + update
+                # Check progressive frontier / difficulty-ladder / per-stage graduation after rollout + update
                 unlock_info = self.vec_env.curriculum.maybe_unlock()
                 if unlock_info is not None:
                     old_tier = unlock_info["tier_idx"]
                     self.save_checkpoint(f"tier{old_tier}_mastered.pt")
-                    print(
-                        f"  *** [CURRICULUM UNLOCK @ Step {self.global_step} | Tier {old_tier}/{len(self.vec_env.curriculum.tier_bounds)}] "
-                        f"Active stages: {unlock_info['old_active']} -> {unlock_info['new_active']}/{self.vec_env.curriculum._num_unique_stages} "
-                        f"(cov={unlock_info['difficulty_coverage']*100:.1f}%, prev win={unlock_info['active_win_ema']*100:.1f}% "
-                        f"min_tier_win={unlock_info.get('newest_tier_min_win', 0.0)*100:.1f}% perf={unlock_info['active_perfect_ema']*100:.1f}%) ***",
-                        flush=True,
-                    )
+                    if "graduated_desc" in unlock_info:
+                        print(
+                            f"  *** [STAGE GRADUATION @ Step {self.global_step} | {unlock_info['graduated_desc']}] "
+                            f"cov={unlock_info['difficulty_coverage']*100:.1f}%, pool win={unlock_info['active_win_ema']*100:.1f}% "
+                            f"perf={unlock_info['active_perfect_ema']*100:.1f}% ***",
+                            flush=True,
+                        )
+                    else:
+                        print(
+                            f"  *** [CURRICULUM UNLOCK @ Step {self.global_step} | Tier {old_tier}/{len(self.vec_env.curriculum.tier_bounds)}] "
+                            f"Active stages: {unlock_info['old_active']} -> {unlock_info['new_active']}/{self.vec_env.curriculum._num_unique_stages} "
+                            f"(cov={unlock_info['difficulty_coverage']*100:.1f}%, prev win={unlock_info['active_win_ema']*100:.1f}% "
+                            f"min_tier_win={unlock_info.get('newest_tier_min_win', 0.0)*100:.1f}% perf={unlock_info['active_perfect_ema']*100:.1f}%) ***",
+                            flush=True,
+                        )
 
                 if update % cfg.log_every_updates == 0 or update == num_updates:
                     elapsed = time.perf_counter() - t_start

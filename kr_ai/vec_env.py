@@ -45,6 +45,7 @@ class StageCurriculum:
         tier_sizes: Optional[List[int]] = None,
         unlock_win_threshold: float = 0.70,
         min_tier_stage_win: float = 0.0,
+        per_stage_graduation: bool = False,
         min_episodes_per_stage: int = 12,
         seed: int = 42,
     ) -> None:
@@ -54,6 +55,7 @@ class StageCurriculum:
         self._fixed_min_prob = min_prob
         self.unlock_win_threshold = unlock_win_threshold
         self.min_tier_stage_win = min_tier_stage_win
+        self.per_stage_graduation = per_stage_graduation
         self.min_episodes_per_stage = min_episodes_per_stage
         self.rng = np.random.default_rng(seed)
 
@@ -67,6 +69,9 @@ class StageCurriculum:
             self.tier_idx = 0
             self.active_count = len(stages)
 
+        self.unlocked = np.zeros(len(stages), dtype=np.bool_)
+        self.unlocked[: self.active_count] = True
+
         # Rolling EMA stats per stage
         self.perfect_ema = np.zeros(len(stages), dtype=np.float64)
         self.win_ema = np.zeros(len(stages), dtype=np.float64)
@@ -76,18 +81,19 @@ class StageCurriculum:
         self._num_unique_stages = len({(s.level_idx, s.level_mode) for s in stages})
 
     def _active_indices(self) -> np.ndarray:
-        """Return indices < active_count, auto-retiring lower difficulties once a higher difficulty is unlocked."""
+        """Return currently unlocked indices, auto-retiring lower difficulties once a higher difficulty is unlocked."""
         best_diff: Dict[Tuple[int, int], int] = {}
-        for i in range(self.active_count):
-            s = self.stages[i]
+        for i, s in enumerate(self.stages):
+            if not self.unlocked[i]:
+                continue
             lm = (s.level_idx, s.level_mode)
             if s.level_difficulty > best_diff.get(lm, -1):
                 best_diff[lm] = s.level_difficulty
         return np.asarray(
             [
                 i
-                for i in range(self.active_count)
-                if self.stages[i].level_difficulty == best_diff[(self.stages[i].level_idx, self.stages[i].level_mode)]
+                for i, s in enumerate(self.stages)
+                if self.unlocked[i] and s.level_difficulty == best_diff[(s.level_idx, s.level_mode)]
             ],
             dtype=np.int64,
         )
@@ -142,10 +148,54 @@ class StageCurriculum:
         self.wave_ema[stage_idx] = (1 - alpha) * self.wave_ema[stage_idx] + alpha * float(wave_frac)
 
     def maybe_unlock(self) -> Optional[Dict[str, Any]]:
-        """Unlock the next difficulty/stage tier when the active pool AND latest tier meet the mastery gate."""
+        """Unlock the next difficulty/stage tier (or graduate individual stages independently)."""
+        act = self._active_indices()
+        if self.per_stage_graduation:
+            stage_thresh = self.min_tier_stage_win if self.min_tier_stage_win > 0.0 else self.unlock_win_threshold
+            graduated_descs: List[str] = []
+            graduated_wins: List[float] = []
+            for idx in act:
+                i = int(idx)
+                if int(self.episodes[i]) < self.min_episodes_per_stage:
+                    continue
+                if float(self.win_ema[i]) < stage_thresh:
+                    continue
+                cur_s = self.stages[i]
+                # Find the lowest locked difficulty strictly higher than cur_s for the same (level, mode)
+                next_j: Optional[int] = None
+                next_diff = 999
+                for j, cand in enumerate(self.stages):
+                    if self.unlocked[j]:
+                        continue
+                    if cand.level_idx == cur_s.level_idx and cand.level_mode == cur_s.level_mode:
+                        if cur_s.level_difficulty < cand.level_difficulty < next_diff:
+                            next_diff = cand.level_difficulty
+                            next_j = j
+                if next_j is not None:
+                    self.unlocked[next_j] = True
+                    graduated_descs.append(
+                        f"L{cur_s.level_idx:02d} d{cur_s.level_difficulty}->d{next_diff} ({self.win_ema[i]*100:.1f}%)"
+                    )
+                    graduated_wins.append(float(self.win_ema[i]))
+            if not graduated_descs:
+                return None
+            old_active = len(act)
+            self.tier_idx += len(graduated_descs)
+            self.active_count = int(self.unlocked.sum())
+            new_act = self._active_indices()
+            return {
+                "tier_idx": self.tier_idx,
+                "old_active": old_active,
+                "new_active": len(new_act),
+                "difficulty_coverage": self.difficulty_coverage(),
+                "active_win_ema": float(self.win_ema[act].mean()),
+                "active_perfect_ema": float(self.perfect_ema[act].mean()),
+                "newest_tier_min_win": float(min(graduated_wins)),
+                "graduated_desc": ", ".join(graduated_descs),
+            }
+
         if self.tier_idx + 1 >= len(self.tier_bounds):
             return None
-        act = self._active_indices()
         if int(self.episodes[act].min()) < self.min_episodes_per_stage:
             return None
         active_win = float(self.win_ema[act].mean())
@@ -165,6 +215,7 @@ class StageCurriculum:
         old_active = len(act)
         self.tier_idx += 1
         self.active_count = int(self.tier_bounds[self.tier_idx])
+        self.unlocked[: self.active_count] = True
         new_act = self._active_indices()
         return {
             "tier_idx": self.tier_idx,

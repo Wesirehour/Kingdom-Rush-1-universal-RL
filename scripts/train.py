@@ -22,7 +22,7 @@ def parse_args():
             "Stage preset: lvl1 (stage 1 vet), mvp (stages 1-4 vet), "
             "campaign12 (L1-12 vet progressive [6,6]), "
             "breakthrough (L6,8-14 vet focused), "
-            "focus_12_14 (compact 6-stage ladder: L8,10,11 vet + L12-14 Normal->Veteran), "
+            "focus_12_14 (compact 7-stage per-stage ladder: L8-11 vet + L12-14 independent Normal->Veteran), "
             "elite_ladder (L1-26 Easy->Normal->Veteran auto-retiring difficulty ladder), "
             "campaign (all 26 vet fine-grained progressive [6,6,2,2,2,2,2,2,2]), "
             "curriculum (all 78 vet fine-grained progressive), "
@@ -69,10 +69,10 @@ def build_curriculum_plan(preset: str, hero: str):
         stages = make_all_kr1_stages(levels=[6, 8, 9, 10, 11, 12, 13, 14], modes=[1], difficulty=3, hero=hero)
         return stages, None
     if preset == "focus_12_14":
-        # Compact 6-stage difficulty ladder: drop already-mastered L1-L7 so 100% of rollouts target
-        # L8,10,11 Veteran (anti-forgetting) + L12-L14 Normal -> auto-retiring Veteran.
+        # Compact 7-stage per-stage graduation ladder: keep L8-L11 Veteran (anti-forgetting)
+        # while graduating L12, L13, L14 independently from Normal -> Veteran once each hits >= min_tier_win.
         tiers = [
-            make_all_kr1_stages(levels=[8, 10, 11], modes=[1], difficulty=3, hero=hero)
+            make_all_kr1_stages(levels=[8, 9, 10, 11], modes=[1], difficulty=3, hero=hero)
             + make_all_kr1_stages(levels=[12, 13, 14], modes=[1], difficulty=2, hero=hero),
             make_all_kr1_stages(levels=[12, 13, 14], modes=[1], difficulty=3, hero=hero),
         ]
@@ -152,15 +152,17 @@ def main():
         print(f"Loaded weights from {args.resume}", flush=True)
 
     stages, tier_sizes = build_curriculum_plan(args.preset, args.hero)
+    per_stage_grad = args.preset == "focus_12_14"
     min_tier_win = args.min_tier_win
     if min_tier_win is None:
-        min_tier_win = 0.40 if args.preset == "focus_12_14" else 0.0
-    min_eps_per_stage = 15 if min_tier_win > 0.0 else 12
-    tier_desc = (
-        f"progressive tiers={tier_sizes}, unlock_win={args.unlock_win:.2f}, min_tier_win={min_tier_win:.2f}"
-        if tier_sizes
-        else "all active"
-    )
+        min_tier_win = 0.40 if per_stage_grad else 0.0
+    min_eps_per_stage = 15 if (per_stage_grad or min_tier_win > 0.0) else 12
+    if per_stage_grad:
+        tier_desc = f"per-stage graduation tiers={tier_sizes}, stage_grad_win={min_tier_win:.2f}, min_eps={min_eps_per_stage}"
+    elif tier_sizes:
+        tier_desc = f"progressive tiers={tier_sizes}, unlock_win={args.unlock_win:.2f}, min_tier_win={min_tier_win:.2f}"
+    else:
+        tier_desc = "all active"
     print(
         f"\n================ Preset {args.preset} ({len(stages)} stages, {tier_desc}, {args.total_steps:,} steps) ================",
         flush=True,
@@ -171,6 +173,7 @@ def main():
         tier_sizes=tier_sizes,
         unlock_win_threshold=args.unlock_win,
         min_tier_stage_win=min_tier_win,
+        per_stage_graduation=per_stage_grad,
         min_episodes_per_stage=min_eps_per_stage,
         seed=args.seed,
     )
