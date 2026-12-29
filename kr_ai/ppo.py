@@ -161,6 +161,7 @@ class MaskablePPOTrainer:
                 "hidden_dim": self.policy.hidden_dim,
                 "num_heads": self.policy.num_heads,
                 "num_layers": len(self.policy.wp_self_layers),
+                "debiased_slot_logits": bool(getattr(self.policy, "debiased_slot_logits", False)),
             },
             "curriculum": {
                 "perfect_ema": self.vec_env.curriculum.perfect_ema,
@@ -308,6 +309,14 @@ class MaskablePPOTrainer:
 
                             loss = pg_loss + cfg.vf_coef * v_loss - cur_ent_coef * ent_loss
 
+                        with torch.no_grad():
+                            approx_kl = ((ratio - 1.0) - log_ratio).mean().item()
+                        # Pre-step KL circuit breaker: abort BEFORE applying a catastrophic update!
+                        if cfg.target_kl > 0 and approx_kl > 2.5 * cfg.target_kl:
+                            approx_kls.append(approx_kl)
+                            early_stopped = True
+                            break
+
                         self.optimizer.zero_grad(set_to_none=True)
                         self.scaler.scale(loss).backward()
                         self.scaler.unscale_(self.optimizer)
@@ -315,19 +324,13 @@ class MaskablePPOTrainer:
                         self.scaler.step(self.optimizer)
                         self.scaler.update()
 
-                        with torch.no_grad():
-                            approx_kl = ((ratio - 1.0) - log_ratio).mean().item()
                         pg_losses.append(pg_loss.item())
                         v_losses.append(v_loss.item())
                         ent_losses.append(ent_loss.item())
                         approx_kls.append(approx_kl)
                         epoch_kls.append(approx_kl)
 
-                        if cfg.target_kl > 0 and approx_kl > 2.0 * cfg.target_kl:
-                            early_stopped = True
-                            break
-
-                    if early_stopped or (cfg.target_kl > 0 and np.mean(epoch_kls) > 1.5 * cfg.target_kl):
+                    if early_stopped or (cfg.target_kl > 0 and epoch_kls and np.mean(epoch_kls) > 1.5 * cfg.target_kl):
                         break
 
                 # Check progressive frontier / difficulty-ladder / per-stage graduation after rollout + update

@@ -103,10 +103,17 @@ def _masked_categorical(logits: torch.Tensor, mask: torch.Tensor) -> torch.distr
 class SpatialGraphPolicy(nn.Module):
     """Universal Map-Agnostic Actor-Critic using Spatial-Biased Entity Attention + Pointer Heads."""
 
-    def __init__(self, hidden_dim: int = 128, num_heads: int = 4, num_layers: int = 2) -> None:
+    def __init__(
+        self,
+        hidden_dim: int = 128,
+        num_heads: int = 4,
+        num_layers: int = 2,
+        debiased_slot_logits: bool = True,
+    ) -> None:
         super().__init__()
         self.hidden_dim = hidden_dim
         self.num_heads = num_heads
+        self.debiased_slot_logits = debiased_slot_logits
 
         self.global_enc = nn.Sequential(
             nn.Linear(GLOBAL_DIM, hidden_dim),
@@ -188,7 +195,11 @@ class SpatialGraphPolicy(nn.Module):
         nn.init.orthogonal_(self.slot_op_head[-1].weight, gain=0.01)
         nn.init.orthogonal_(self.value_head[-1].weight, gain=1.0)
 
-    def load_state_dict_compat(self, state_dict: Dict[str, torch.Tensor]) -> None:
+    def load_state_dict_compat(
+        self,
+        state_dict: Dict[str, torch.Tensor],
+        src_debiased: Optional[bool] = None,
+    ) -> None:
         """Load v2 checkpoints or semi-transfer v1 checkpoints (zero-init new inputs + map old op_head)."""
         cur = self.state_dict()
         adapted = dict(cur)
@@ -219,6 +230,13 @@ class SpatialGraphPolicy(nn.Module):
                     continue
             if v.shape == cur[k].shape:
                 adapted[k] = v.to(cur[k].device, dtype=cur[k].dtype)
+
+        # When hot-starting a non-debiased checkpoint into debiased (-log(N_k)) mode,
+        # shift global_slot_op_bias by +log(6) (typical mean legal slot count) so Step-0
+        # NOOP/CALL probabilities stay smooth while immediately suppressing N=16 empty-slot spam.
+        if self.debiased_slot_logits and src_debiased is False and "global_slot_op_bias.bias" in adapted:
+            adapted["global_slot_op_bias.bias"] = adapted["global_slot_op_bias.bias"] + math.log(6.0)
+            notes.append("aligned global_slot_op_bias (+log(6)) for -log(N_k) debiased slot logits")
 
         self.load_state_dict(adapted)
         if expanded_keys:
@@ -281,14 +299,20 @@ class SpatialGraphPolicy(nn.Module):
         global_op_logits = self.global_op_head(h_global)                         # [B, 5]
         slot_local_logits = self.slot_op_head(h_slots)                           # [B, S, 11]
         slot_global_bias = self.global_slot_op_bias(h_global).unsqueeze(1)       # [B, 1, 11]
-        slot_op_logits = (slot_local_logits + slot_global_bias).reshape(B, MAX_SLOTS * _NUM_SLOT_OPS)
-        joint_logits = torch.cat([global_op_logits, slot_op_logits], dim=-1)     # [B, 225]
+        slot_op_logits_grid = slot_local_logits + slot_global_bias               # [B, S, 11]
 
         non_slot_mask = obs["op_mask"].bool()[:, self.non_slot_ops]              # [B, 5]
         slot_valid = obs["slot_valid"].bool().unsqueeze(-1)                      # [B, S, 1]
-        slot_op_mask = (
-            obs["slot_mask"].bool()[:, self.slot_ops_list, :].transpose(1, 2) & slot_valid
-        ).contiguous().reshape(B, MAX_SLOTS * _NUM_SLOT_OPS)                     # [B, 220]
+        slot_op_mask_grid = obs["slot_mask"].bool()[:, self.slot_ops_list, :].transpose(1, 2) & slot_valid  # [B, S, 11]
+
+        if self.debiased_slot_logits:
+            # Subtract log(N_k) per slot-op so 16 empty slots do not outvote NOOP or 1 Lv3->Lv4 upgrade by 16:1
+            n_legal = slot_op_mask_grid.float().sum(dim=1, keepdim=True).clamp(min=1.0)
+            slot_op_logits_grid = slot_op_logits_grid - n_legal.log()
+
+        slot_op_logits = slot_op_logits_grid.reshape(B, MAX_SLOTS * _NUM_SLOT_OPS)
+        joint_logits = torch.cat([global_op_logits, slot_op_logits], dim=-1)     # [B, 225]
+        slot_op_mask = slot_op_mask_grid.contiguous().reshape(B, MAX_SLOTS * _NUM_SLOT_OPS)  # [B, 220]
         joint_mask = torch.cat([non_slot_mask, slot_op_mask], dim=-1)            # [B, 225]
 
         joint_dist = _masked_categorical(joint_logits, joint_mask)

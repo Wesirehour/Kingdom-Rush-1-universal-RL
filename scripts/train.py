@@ -46,7 +46,7 @@ def parse_args():
         "--min-tier-win",
         type=float,
         default=None,
-        help="Minimum per-stage win EMA required for EVERY stage in newest tier before unlocking (default: 0.40 for focus_12_14, 0.0 otherwise)",
+        help="Minimum per-stage win EMA required before graduating/unlocking (default: 0.50 for focus_12_14, 0.0 otherwise)",
     )
     p.add_argument("--hero", type=str, default="hero_gerald", help="Hero template name (e.g. hero_gerald, hero_elora, hero_ignus, hero_oni)")
     p.add_argument("--save-dir", type=str, default="checkpoints/run1", help="Checkpoint output directory")
@@ -142,21 +142,27 @@ def main():
         flush=True,
     )
 
-    policy = SpatialGraphPolicy(hidden_dim=args.hidden_dim, num_heads=4, num_layers=args.num_layers).to(device)
+    policy = SpatialGraphPolicy(
+        hidden_dim=args.hidden_dim,
+        num_heads=4,
+        num_layers=args.num_layers,
+        debiased_slot_logits=True,
+    ).to(device)
     n_params = sum(p.numel() for p in policy.parameters())
-    print(f"SpatialGraphPolicy parameters: {n_params:,}", flush=True)
+    print(f"SpatialGraphPolicy parameters: {n_params:,} (debiased_slot_logits=True)", flush=True)
 
     if args.resume:
         ckpt = torch.load(args.resume, map_location=device, weights_only=False)
-        policy.load_state_dict_compat(ckpt["model"])
-        print(f"Loaded weights from {args.resume}", flush=True)
+        src_debiased = bool(ckpt.get("meta", {}).get("debiased_slot_logits", False))
+        policy.load_state_dict_compat(ckpt["model"], src_debiased=src_debiased)
+        print(f"Loaded weights from {args.resume} (src_debiased={src_debiased})", flush=True)
 
     stages, tier_sizes = build_curriculum_plan(args.preset, args.hero)
     per_stage_grad = args.preset == "focus_12_14"
     min_tier_win = args.min_tier_win
     if min_tier_win is None:
-        min_tier_win = 0.40 if per_stage_grad else 0.0
-    min_eps_per_stage = 15 if (per_stage_grad or min_tier_win > 0.0) else 12
+        min_tier_win = 0.50 if per_stage_grad else 0.0
+    min_eps_per_stage = 20 if per_stage_grad else (15 if min_tier_win > 0.0 else 12)
     if per_stage_grad:
         tier_desc = f"per-stage graduation tiers={tier_sizes}, stage_grad_win={min_tier_win:.2f}, min_eps={min_eps_per_stage}"
     elif tier_sizes:

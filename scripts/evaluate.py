@@ -40,9 +40,15 @@ def main():
     hidden_dim = args.hidden_dim if args.hidden_dim is not None else int(meta.get("hidden_dim", 128))
     num_layers = args.num_layers if args.num_layers is not None else int(meta.get("num_layers", 2))
     frame_skip = args.frame_skip if args.frame_skip is not None else int(meta.get("frame_skip", 15))
+    debiased = bool(meta.get("debiased_slot_logits", False))
 
-    policy = SpatialGraphPolicy(hidden_dim=hidden_dim, num_heads=4, num_layers=num_layers).to(device)
-    policy.load_state_dict_compat(ckpt["model"])
+    policy = SpatialGraphPolicy(
+        hidden_dim=hidden_dim,
+        num_heads=4,
+        num_layers=num_layers,
+        debiased_slot_logits=debiased,
+    ).to(device)
+    policy.load_state_dict_compat(ckpt["model"], src_debiased=debiased)
     policy.eval()
 
     env = KingdomRushEnv(frame_skip=frame_skip)

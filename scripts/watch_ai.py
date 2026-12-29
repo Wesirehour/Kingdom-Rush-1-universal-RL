@@ -25,9 +25,18 @@ def main():
     args = p.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    policy = SpatialGraphPolicy(hidden_dim=args.hidden_dim, num_heads=4, num_layers=args.num_layers).to(device)
     ckpt = torch.load(args.checkpoint, map_location=device, weights_only=False)
-    policy.load_state_dict_compat(ckpt["model"])
+    meta = ckpt.get("meta", {})
+    hidden_dim = int(meta.get("hidden_dim", args.hidden_dim))
+    num_layers = int(meta.get("num_layers", args.num_layers))
+    debiased = bool(meta.get("debiased_slot_logits", False))
+    policy = SpatialGraphPolicy(
+        hidden_dim=hidden_dim,
+        num_heads=4,
+        num_layers=num_layers,
+        debiased_slot_logits=debiased,
+    ).to(device)
+    policy.load_state_dict_compat(ckpt["model"], src_debiased=debiased)
     policy.eval()
 
     env = os.environ.copy()
