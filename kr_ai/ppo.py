@@ -29,8 +29,8 @@ class PPOConfig:
     minibatch_size: int = 256     # 16 minibatches/epoch
     update_epochs: int = 4
     learning_rate: float = 3e-4
-    gamma: float = 0.996          # long-horizon discount (with frame_skip=30 -> ~250s effective horizon)
-    gae_lambda: float = 0.95
+    gamma: float = 0.9985         # long-horizon discount (0.9985^1100 = 0.192 so Wave-20 victory reaches Wave 1)
+    gae_lambda: float = 0.96
     clip_coef: float = 0.2
     target_kl: float = 0.025      # early-stop PPO epochs when approx_kl > 1.5 * target_kl
     ent_coef: float = 0.01        # starting entropy bonus to keep tower diversity healthy

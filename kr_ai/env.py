@@ -288,12 +288,12 @@ class KingdomRushEnv:
         delta_lives = int(raw.get("delta_lives", 0))
         early_gold = int(raw.get("early_gold", 0))
 
-        # Meaningful combat & normalized wave-progression signal (beats passive stalling)
-        reward += 0.003 * enemies_killed
+        # Gentle combat & normalized wave-progression signal (kept small so winning dominates Lv1 kill-farming)
+        reward += 0.001 * enemies_killed
         if delta_wave > 0:
             reward += 0.40 * (delta_wave / wave_total)
         if early_gold > 0:
-            reward += 0.0003 * early_gold
+            reward += 0.0002 * early_gold
 
         # Tiny anti-spam cost on zero-gold micro ops & anti-churn feedback on selling
         if op in (OP_MOVE_HERO, OP_SET_RALLY):
@@ -314,19 +314,18 @@ class KingdomRushEnv:
         else:
             self._pre_wave_steps = 0
 
-        # Terminal bonuses
+        # Terminal bonuses (victory-dominant so 1,000+ step Elite stages prioritize winning over Lv1 kill-farming)
         truncated = False
         if done:
             if victory:
+                reward += 1.50 + 1.00 * (lives / max(1, max_lives))
                 if lives >= max_lives:
-                    reward += 1.50  # Perfect 3-star / 0-leak clear!
-                else:
-                    reward += 0.30 + 0.60 * (lives / max(1, max_lives))
+                    reward += 0.50  # Perfect 3-star / 0-leak clear -> +3.00 total
             else:
-                reward -= 0.60
+                reward -= 0.80
         elif self._step_count >= self.max_steps:
             truncated = True
-            reward -= 0.40
+            reward -= 0.50
 
         info = {
             "level_idx": self._cur_opts["level_idx"],

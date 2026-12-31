@@ -22,7 +22,7 @@ def parse_args():
             "Stage preset: lvl1 (stage 1 vet), mvp (stages 1-4 vet), "
             "campaign12 (L1-12 vet progressive [6,6]), "
             "breakthrough (L6,8-14 vet focused), "
-            "focus_12_14 (compact 7-stage per-stage ladder: L8-11 vet + L12-14 independent Normal->Veteran), "
+            "focus_12_14 (compact 7-stage per-stage ladder: L8-12 vet + L13-14 independent Easy->Normal->Veteran), "
             "elite_ladder (L1-26 Easy->Normal->Veteran auto-retiring difficulty ladder), "
             "campaign (all 26 vet fine-grained progressive [6,6,2,2,2,2,2,2,2]), "
             "curriculum (all 78 vet fine-grained progressive), "
@@ -37,6 +37,7 @@ def parse_args():
     p.add_argument("--num-steps", type=int, default=512, help="Rollout horizon per env per update")
     p.add_argument("--minibatch-size", type=int, default=256, help="PPO minibatch size")
     p.add_argument("--lr", type=float, default=3e-4, help="Initial AdamW learning rate")
+    p.add_argument("--gamma", type=float, default=0.9985, help="Discount factor for long-horizon credit assignment")
     p.add_argument("--ent-coef", type=float, default=0.01, help="Initial entropy bonus coefficient")
     p.add_argument("--ent-coef-end", type=float, default=0.003, help="Final annealed entropy bonus coefficient")
     p.add_argument("--target-kl", type=float, default=0.025, help="Target KL divergence for PPO early stopping")
@@ -57,6 +58,7 @@ def parse_args():
     p.add_argument("--hero", type=str, default="hero_gerald", help="Hero template name (e.g. hero_gerald, hero_elora, hero_ignus, hero_oni)")
     p.add_argument("--save-dir", type=str, default="checkpoints/run1", help="Checkpoint output directory")
     p.add_argument("--resume", type=str, default=None, help="Path to checkpoint .pt to resume weights from")
+    p.add_argument("--reset-critic", action="store_true", help="Re-initialize Critic value_head when resuming after reward/gamma changes")
     p.add_argument("--seed", type=int, default=42, help="Random seed")
     return p.parse_args()
 
@@ -75,12 +77,13 @@ def build_curriculum_plan(preset: str, hero: str):
         stages = make_all_kr1_stages(levels=[6, 8, 9, 10, 11, 12, 13, 14], modes=[1], difficulty=3, hero=hero)
         return stages, None
     if preset == "focus_12_14":
-        # Compact 7-stage per-stage graduation ladder: keep L8-L11 Veteran (anti-forgetting)
-        # while graduating L12, L13, L14 independently from Normal -> Veteran once each hits >= min_tier_win.
+        # Compact 7-stage per-stage 3-step graduation ladder: keep mastered L8-L12 Veteran (anti-forgetting)
+        # while graduating L13 & L14 independently Easy -> Normal -> Veteran with healthy lower-diff anchoring.
         tiers = [
-            make_all_kr1_stages(levels=[8, 9, 10, 11], modes=[1], difficulty=3, hero=hero)
-            + make_all_kr1_stages(levels=[12, 13, 14], modes=[1], difficulty=2, hero=hero),
-            make_all_kr1_stages(levels=[12, 13, 14], modes=[1], difficulty=3, hero=hero),
+            make_all_kr1_stages(levels=[8, 9, 10, 11, 12], modes=[1], difficulty=3, hero=hero)
+            + make_all_kr1_stages(levels=[13, 14], modes=[1], difficulty=1, hero=hero),
+            make_all_kr1_stages(levels=[13, 14], modes=[1], difficulty=2, hero=hero),
+            make_all_kr1_stages(levels=[13, 14], modes=[1], difficulty=3, hero=hero),
         ]
         stages = [s for t in tiers for s in t]
         tier_sizes = [len(t) for t in tiers]
@@ -161,6 +164,13 @@ def main():
         ckpt = torch.load(args.resume, map_location=device, weights_only=False)
         src_debiased = bool(ckpt.get("meta", {}).get("debiased_slot_logits", False))
         policy.load_state_dict_compat(ckpt["model"], src_debiased=src_debiased)
+        if args.reset_critic:
+            import math
+            torch.nn.init.orthogonal_(policy.value_head[0].weight, gain=math.sqrt(2))
+            torch.nn.init.zeros_(policy.value_head[0].bias)
+            torch.nn.init.orthogonal_(policy.value_head[-1].weight, gain=1.0)
+            torch.nn.init.zeros_(policy.value_head[-1].bias)
+            print("Re-initialized Critic value_head (--reset-critic) for updated reward/gamma scale", flush=True)
         print(f"Loaded weights from {args.resume} (src_debiased={src_debiased})", flush=True)
 
     stages, tier_sizes = build_curriculum_plan(args.preset, args.hero)
@@ -212,6 +222,7 @@ def main():
         num_steps=args.num_steps,
         minibatch_size=args.minibatch_size,
         learning_rate=args.lr,
+        gamma=args.gamma,
         ent_coef=args.ent_coef,
         ent_coef_end=args.ent_coef_end,
         target_kl=args.target_kl,
