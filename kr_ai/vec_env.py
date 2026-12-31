@@ -46,6 +46,7 @@ class StageCurriculum:
         unlock_win_threshold: float = 0.70,
         min_tier_stage_win: float = 0.0,
         per_stage_graduation: bool = False,
+        anchor_win_threshold: float = 0.0,
         min_episodes_per_stage: int = 12,
         seed: int = 42,
     ) -> None:
@@ -56,6 +57,7 @@ class StageCurriculum:
         self.unlock_win_threshold = unlock_win_threshold
         self.min_tier_stage_win = min_tier_stage_win
         self.per_stage_graduation = per_stage_graduation
+        self.anchor_win_threshold = anchor_win_threshold
         self.min_episodes_per_stage = min_episodes_per_stage
         self.rng = np.random.default_rng(seed)
 
@@ -138,6 +140,25 @@ class StageCurriculum:
 
         choice = int(self.rng.choice(n, p=probs))
         idx = int(act[choice])
+
+        # Adaptive lower-difficulty anchor: when a newly graduated higher-difficulty stage
+        # has win_ema < anchor_win_threshold (e.g. 0%-win Veteran deadlock), mix 50% of its
+        # highest unlocked lower-difficulty version so PPO keeps receiving positive victory
+        # gradients on the exact same map geometry instead of collapsing on 0%-win loss farming.
+        if self.anchor_win_threshold > 0.0 and float(self.win_ema[idx]) < self.anchor_win_threshold:
+            cur_s = self.stages[idx]
+            anchor_idx: Optional[int] = None
+            anchor_diff = -1
+            for j, cand in enumerate(self.stages):
+                if not self.unlocked[j]:
+                    continue
+                if cand.level_idx == cur_s.level_idx and cand.level_mode == cur_s.level_mode:
+                    if anchor_diff < cand.level_difficulty < cur_s.level_difficulty:
+                        anchor_diff = cand.level_difficulty
+                        anchor_idx = j
+            if anchor_idx is not None and float(self.rng.random()) < 0.50:
+                idx = anchor_idx
+
         return idx, self.stages[idx]
 
     def record(self, stage_idx: int, victory: bool, perfect: bool, wave_frac: float) -> None:

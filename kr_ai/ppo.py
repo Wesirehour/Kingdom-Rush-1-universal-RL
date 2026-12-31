@@ -210,6 +210,8 @@ class MaskablePPOTrainer:
         t_start = time.perf_counter()
         best_eval_score = -1.0
         best_plr_win = -1.0
+        best_vet_score = -1.0
+        best_vet_plr_win = -1.0
 
         try:
             for update in range(1, num_updates + 1):
@@ -386,7 +388,11 @@ class MaskablePPOTrainer:
                         self.writer.add_scalar("plr/mean_perfect_ema", csum["mean_perfect_ema"], self.global_step)
                         self.writer.add_scalar("plr/global_win_ema", csum["global_win_ema"], self.global_step)
 
-                if cfg.eval_every_updates > 0 and (update % cfg.eval_every_updates == 0 or update == num_updates):
+                should_eval = (
+                    cfg.eval_every_updates > 0
+                    and (update % cfg.eval_every_updates == 0 or update == num_updates)
+                ) or (unlock_info is not None)
+                if should_eval:
                     ev = self._run_greedy_eval()
                     csum = self.vec_env.curriculum.summary()
                     raw_eval_score = 0.50 * ev["eval_perfect"] + 0.35 * ev["eval_win"] + 0.15 * ev["eval_lives_frac"]
@@ -411,6 +417,19 @@ class MaskablePPOTrainer:
                         best_eval_score = global_eval_score
                         best_plr_win = plr_gwin
                         self.save_checkpoint("best.pt")
+                    if csum["difficulty_coverage"] >= 0.9999:
+                        vet_improved = (raw_eval_score > best_vet_score + 1e-6) or (
+                            abs(raw_eval_score - best_vet_score) <= 1e-6 and plr_gwin > best_vet_plr_win + 1e-4
+                        )
+                        if vet_improved:
+                            best_vet_score = raw_eval_score
+                            best_vet_plr_win = plr_gwin
+                            self.save_checkpoint("best_vet.pt")
+                            print(
+                                f"    *** Saved best_vet.pt (100% Veteran win={ev['eval_win']*100:.1f}% "
+                                f"perf={ev['eval_perfect']*100:.1f}% score={raw_eval_score:.3f}) ***",
+                                flush=True,
+                            )
 
                 if update % cfg.save_every_updates == 0 or update == num_updates:
                     self.save_checkpoint("latest.pt")

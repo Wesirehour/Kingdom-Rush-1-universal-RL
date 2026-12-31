@@ -46,7 +46,13 @@ def parse_args():
         "--min-tier-win",
         type=float,
         default=None,
-        help="Minimum per-stage win EMA required before graduating/unlocking (default: 0.50 for focus_12_14, 0.0 otherwise)",
+        help="Minimum per-stage win EMA required before graduating/unlocking (default: 0.45 for focus_12_14, 0.0 otherwise)",
+    )
+    p.add_argument(
+        "--anchor-win",
+        type=float,
+        default=None,
+        help="If > 0, mix 50%% lower-difficulty anchor rollouts while a graduated stage has win_ema < anchor-win (default: 0.15 for focus_12_14/elite_ladder)",
     )
     p.add_argument("--hero", type=str, default="hero_gerald", help="Hero template name (e.g. hero_gerald, hero_elora, hero_ignus, hero_oni)")
     p.add_argument("--save-dir", type=str, default="checkpoints/run1", help="Checkpoint output directory")
@@ -161,12 +167,21 @@ def main():
     per_stage_grad = args.preset == "focus_12_14"
     min_tier_win = args.min_tier_win
     if min_tier_win is None:
-        min_tier_win = 0.50 if per_stage_grad else 0.0
-    min_eps_per_stage = 20 if per_stage_grad else (15 if min_tier_win > 0.0 else 12)
+        min_tier_win = 0.45 if per_stage_grad else 0.0
+    anchor_win = args.anchor_win
+    if anchor_win is None:
+        anchor_win = 0.15 if args.preset in ("focus_12_14", "elite_ladder") else 0.0
+    min_eps_per_stage = 15 if (per_stage_grad or min_tier_win > 0.0) else 12
     if per_stage_grad:
-        tier_desc = f"per-stage graduation tiers={tier_sizes}, stage_grad_win={min_tier_win:.2f}, min_eps={min_eps_per_stage}"
+        tier_desc = (
+            f"per-stage graduation tiers={tier_sizes}, stage_grad_win={min_tier_win:.2f}, "
+            f"anchor_win={anchor_win:.2f}, min_eps={min_eps_per_stage}"
+        )
     elif tier_sizes:
-        tier_desc = f"progressive tiers={tier_sizes}, unlock_win={args.unlock_win:.2f}, min_tier_win={min_tier_win:.2f}"
+        tier_desc = (
+            f"progressive tiers={tier_sizes}, unlock_win={args.unlock_win:.2f}, "
+            f"min_tier_win={min_tier_win:.2f}, anchor_win={anchor_win:.2f}"
+        )
     else:
         tier_desc = "all active"
     print(
@@ -180,6 +195,7 @@ def main():
         unlock_win_threshold=args.unlock_win,
         min_tier_stage_win=min_tier_win,
         per_stage_graduation=per_stage_grad,
+        anchor_win_threshold=anchor_win,
         min_episodes_per_stage=min_eps_per_stage,
         seed=args.seed,
     )
