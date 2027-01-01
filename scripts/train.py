@@ -17,10 +17,11 @@ def parse_args():
         "--preset",
         type=str,
         default="campaign12",
-        choices=["lvl1", "mvp", "campaign12", "breakthrough", "focus_12_14", "elite_ladder", "campaign", "all", "curriculum"],
+        choices=["lvl1", "mvp", "campaign12", "main36", "breakthrough", "focus_12_14", "elite_ladder", "campaign", "all", "curriculum"],
         help=(
             "Stage preset: lvl1 (stage 1 vet), mvp (stages 1-4 vet), "
             "campaign12 (L1-12 vet progressive [6,6]), "
+            "main36 (L1-12 Campaign + progressive Heroic & Iron Veteran [16,4,4,4,4,4] = 36 stages), "
             "breakthrough (L6,8-14 vet focused), "
             "focus_12_14 (compact 7-stage per-stage ladder: L8-12 vet + L13-14 independent Easy->Normal->Veteran), "
             "elite_ladder (L1-26 Easy->Normal->Veteran auto-retiring difficulty ladder), "
@@ -72,6 +73,21 @@ def build_curriculum_plan(preset: str, hero: str):
     if preset == "campaign12":
         stages = make_all_kr1_stages(levels=list(range(1, 13)), modes=[1], difficulty=3, hero=hero)
         return stages, [6, 6]
+    if preset == "main36":
+        # L1-12 Campaign + progressive Heroic & Iron Veteran (36 stages total).
+        # Iron's native tower restrictions (B, AB, AM, BE, BM, ABM) force mastery of all 4 tower families!
+        tiers = [
+            make_all_kr1_stages(levels=list(range(1, 13)), modes=[1], difficulty=3, hero=hero)
+            + make_all_kr1_stages(levels=[1, 2], modes=[2, 3], difficulty=3, hero=hero),
+            make_all_kr1_stages(levels=[3, 4], modes=[2, 3], difficulty=3, hero=hero),
+            make_all_kr1_stages(levels=[5, 6], modes=[2, 3], difficulty=3, hero=hero),
+            make_all_kr1_stages(levels=[7, 8], modes=[2, 3], difficulty=3, hero=hero),
+            make_all_kr1_stages(levels=[9, 10], modes=[2, 3], difficulty=3, hero=hero),
+            make_all_kr1_stages(levels=[11, 12], modes=[2, 3], difficulty=3, hero=hero),
+        ]
+        stages = [s for t in tiers for s in t]
+        tier_sizes = [len(t) for t in tiers]
+        return stages, tier_sizes
     if preset == "breakthrough":
         # Focused breakthrough pool: retain L6,8-11 (incl. fixed L9) while breaking L12/L13/L14 magic-resist walls
         stages = make_all_kr1_stages(levels=[6, 8, 9, 10, 11, 12, 13, 14], modes=[1], difficulty=3, hero=hero)
@@ -177,7 +193,12 @@ def main():
     per_stage_grad = args.preset == "focus_12_14"
     min_tier_win = args.min_tier_win
     if min_tier_win is None:
-        min_tier_win = 0.45 if per_stage_grad else 0.0
+        if per_stage_grad:
+            min_tier_win = 0.45
+        elif args.preset == "main36":
+            min_tier_win = 0.25
+        else:
+            min_tier_win = 0.0
     anchor_win = args.anchor_win
     if anchor_win is None:
         anchor_win = 0.15 if args.preset in ("focus_12_14", "elite_ladder") else 0.0
